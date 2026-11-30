@@ -160,15 +160,17 @@ function extractWiringWiresFromTokens(tokens: string[]): WireSegment[] {
     const body = tokens.slice(ws + 2, we);
     let wireLayer = '';
     for (const t of body) { if (t !== '(' && t !== ')') { wireLayer = t.replace(/"/g, ''); break; } }
-    // 找 path 子节点
     const pathRes = findChildrenByToken(body, 'path', 0, body.length);
     for (const [ps, pe] of pathRes) {
       const pb = body.slice(ps + 2, pe);
       let pathLayer = wireLayer;
+      let pathWidth: number | undefined;
       let startIdx = 0;
       if (pb.length >= 2 && !Number.isNaN(parseNumber(pb[1]))) {
+        // (path F.Cu 10 x1 y1 x2 y2 ...)  layer 后跟 width 数字
         pathLayer = pb[0].replace(/"/g, '');
-        startIdx = 1;
+        pathWidth = parseNumber(pb[1]);
+        startIdx = 2;
       } else if (pb.length >= 1 && pb[0].startsWith('"')) {
         pathLayer = pb[0].replace(/"/g, '');
         startIdx = 1;
@@ -181,7 +183,7 @@ function extractWiringWiresFromTokens(tokens: string[]): WireSegment[] {
       }
       if (pts.length >= 2) {
         for (let i = 0; i + 1 < pts.length; i++) {
-          segs.push({ x1: pts[i].x, y1: pts[i].y, x2: pts[i + 1].x, y2: pts[i + 1].y, layer: pathLayer });
+          segs.push({ x1: pts[i].x, y1: pts[i].y, x2: pts[i + 1].x, y2: pts[i + 1].y, layer: pathLayer, width: pathWidth });
         }
       }
     }
@@ -328,7 +330,8 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
       for (const p of pathCandidates) {
         const pathLayer = p.layer ?? p._layer ?? wireLayer;
         const coords: number[] = p.coordinates ?? p._coordinates ?? [];
-        const skipFirst = (p.width !== undefined || p._width !== undefined);
+        const pathWidth = p.width ?? p._width;
+        const skipFirst = pathWidth !== undefined;
         const pts = coordPairs(coords, skipFirst);
         if (pts.length >= 2) {
           if (pathLayer) layerSet.add(pathLayer);
@@ -337,6 +340,7 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
               x1: pts[i].x, y1: pts[i].y,
               x2: pts[i + 1].x, y2: pts[i + 1].y,
               layer: pathLayer,
+              width: pathWidth,
             });
           }
         }
@@ -472,7 +476,7 @@ function drawBoard(g: PIXI.Graphics, data: BoardData): void {
   const s = data.unitScale;
   g.beginFill(0x1e1e1e, 1);
   if (data.boundary.length >= 2) {
-    g.lineStyle(1.5, 0x42a5f5, 1);
+    g.lineStyle(3 * s, 0x42a5f5, 1);
     const first = toPx(data.boundary[0].x, data.boundary[0].y, s);
     g.moveTo(first.x, first.y);
     for (let i = 1; i < data.boundary.length; i++) {
@@ -498,7 +502,8 @@ function drawWires(g: PIXI.Graphics, wires: WireSegment[], scale: number, enable
     const layerName = w.layer ?? '';
     if (layerName && !enabledLayers.has(layerName)) continue;
     const { color, alpha } = layerColor(layerName);
-    const wPx = Math.max(0.5, (w.width ?? 10) * scale * 0.1);
+    // width 是 mil 单位，直接 × unitScale 得到 px
+    const wPx = Math.max(0.5, (w.width ?? 10) * scale);
     g.lineStyle(wPx, color, alpha);
     const a = toPx(w.x1, w.y1, scale);
     const b = toPx(w.x2, w.y2, scale);
