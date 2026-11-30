@@ -2,8 +2,7 @@ import * as PIXI from 'pixi.js';
 import { Viewport } from 'pixi-viewport';
 import { parseSpectraDsn } from 'dsnts';
 
-// ---- 极简 S-expr 兜底解析（dsnts 失败时使用）----
-// 只提取我们关心的 unit / boundary path / place（component 位置）
+// ---- 极简 S-expr 兜底解析（dsnts 失败时也用它拿 via 坐标）----
 function tokenizeSexpr(text: string): string[] {
   const tokens: string[] = [];
   let i = 0;
@@ -26,12 +25,10 @@ function tokenizeSexpr(text: string): string[] {
   return tokens;
 }
 
-function findChildrenByToken(tokens: string[], target: string, fromIdx = 0): number[][] {
-  // 扫描所有 (target ...) 的起始位置，返回 [startIdx, endIdx] 对
+function findChildrenByToken(tokens: string[], target: string, fromIdx = 0, limitIdx = Infinity): number[][] {
   const results: number[][] = [];
-  for (let i = fromIdx; i < tokens.length; i++) {
+  for (let i = fromIdx; i < tokens.length && i < limitIdx; i++) {
     if (tokens[i] === '(' && tokens[i + 1] === target) {
-      // 匹配到对应的 ')'
       let depth = 1; let j = i + 2;
       while (j < tokens.length && depth > 0) {
         if (tokens[j] === '(') depth++;
@@ -48,7 +45,6 @@ function extractWrappingToken(tokens: string[], name: string): string[] {
   const res = findChildrenByToken(tokens, name);
   if (res.length === 0) return [];
   const [s, e] = res[0];
-  // 去掉首尾的 (name 和 )
   return tokens.slice(s + 2, e);
 }
 
@@ -64,16 +60,23 @@ interface ComponentInstance {
   rotation: number;
   image: FootprintShape | null;
 }
+interface WireSegment { x1: number; y1: number; x2: number; y2: number; layer?: string; width?: number; }
+interface ViaPoint { x: number; y: number; padstack?: string; }
+interface PadstackDef { id: string; shapes: { type: string; radius?: number; w?: number; h?: number }[]; }
+interface BoardLayer { name: string; type: string; color: number; alpha: number; }
 interface BoardData {
   boundary: { x: number; y: number }[];
   components: ComponentInstance[];
-  wires: { x1: number; y1: number; x2: number; y2: number; layer?: string; width?: number }[];
+  wires: WireSegment[];
+  vias: ViaPoint[];
+  padstacks: Record<string, PadstackDef>;
+  layers: BoardLayer[];
   dsnUnit: string;
   unitScale: number;
   warnings: string[];
 }
 
-// ---- 单位换算 ----
+// ---- 单位 / 配色 ----
 const UNIT_TO_MIL: Record<string, number> = {
   mil: 1, mm: 1000 / 25.4, 'in': 1000, inch: 1000, cm: 1000 / 2.54, m: 1000000 / 25.4,
 };
@@ -84,11 +87,111 @@ function getUnitToPx(unit: string | undefined): number {
 }
 function parseNumber(v: unknown): number { const n = Number(v); return Number.isFinite(n) ? n : 0; }
 
+// layer → {color, alpha} 映射（按名字前缀分类）
+const LAYER_COLOR_MAP: Array<{ match: RegExp; color: number; alpha: number }> = [
+  { match: /^F\.Cu|TOP/i,       color: 0xff5a5a, alpha: 0.9 },
+  { match: /^B\.Cu|BOTTOM/i,    color: 0x5aaaff, alpha: 0.9 },
+  { match: /^In\d*\.Cu|INNER/i, color: 0xffd93d, alpha: 0.85 },
+  { match: /SilkScreen|SILK/i,  color: 0xffffff, alpha: 0.75 },
+  { match: /SolderMask|MASK/i,  color: 0x66cc66, alpha: 0.55 },
+  { match: /Paste|PASTE/i,      color: 0xffcc66, alpha: 0.6 },
+  { match: /KeepOut|KEEP/i,     color: 0xff33ff, alpha: 0.6 },
+  { match: /Drill|DRD/i,        color: 0x999999, alpha: 0.7 },
+];
+function layerColor(name: string): { color: number; alpha: number } {
+  for (const rule of LAYER_COLOR_MAP) if (rule.match.test(name)) return { color: rule.color, alpha: rule.alpha };
+  return { color: 0xbbbbbb, alpha: 0.8 };
+}
+
+// ---- 辅助 ----
+function coordPairs(coords: unknown, skipFirst = false): { x: number; y: number }[] {
+  if (!Array.isArray(coords)) return [];
+  let arr = coords as number[];
+  if (skipFirst && arr.length > 1) arr = arr.slice(1);
+  if (arr.length % 2 === 1 && arr.length > 2) arr = arr.slice(0, -1);
+  const pts: { x: number; y: number }[] = [];
+  for (let i = 0; i + 1 < arr.length; i += 2) pts.push({ x: Number(arr[i]), y: Number(arr[i + 1]) });
+  return pts;
+}
+function parsePinString(s: string): { pinId?: string; padstackId?: string; x: number; y: number } | null {
+  const m = s.match(/\(pin\s+(\S+)\s+(\S+)\s+([\-\d.e]+)\s+([\-\d.e]+)/);
+  if (!m) return null;
+  return { pinId: m[1], padstackId: m[2], x: Number(m[3]), y: Number(m[4]) };
+}
+function parseOutlineString(s: string): { x: number; y: number }[] {
+  const nums = (s.match(/[\-\d.e]+/g) ?? []).map(Number);
+  let arr = nums;
+  if (arr.length > 2 && arr.length % 2 === 0) {
+    const withoutFirst = arr.slice(1);
+    if (withoutFirst.length % 2 === 1) arr = withoutFirst.slice(0, -1);
+  } else if (arr.length % 2 === 1 && arr.length > 3) arr = arr.slice(1);
+  if (arr.length % 2 === 1 && arr.length > 2) arr = arr.slice(0, -1);
+  const pts: { x: number; y: number }[] = [];
+  for (let i = 0; i + 1 < arr.length; i += 2) pts.push({ x: arr[i], y: arr[i + 1] });
+  return pts;
+}
+
+// ---- 从 S-expr tokenizer 拿 via 坐标（兜底 + 主用，dsnts 不暴露坐标）----
+function extractViasFromTokens(tokens: string[]): ViaPoint[] {
+  const vias: ViaPoint[] = [];
+  const viaRes = findChildrenByToken(tokens, 'via');
+  for (const [vs, ve] of viaRes) {
+    const body = tokens.slice(vs + 2, ve);
+    let padstack = '';
+    // via (padstack) 后面可能跟 shape 定义，先读第一个非括号的 token 作为 padstack 名
+    for (const t of body) { if (t !== '(' && t !== ')') { padstack = t.replace(/"/g, ''); break; } }
+    // 在子括号里找 (point x y)
+    const pointRes = findChildrenByToken(body, 'point', 0, body.length);
+    for (const [ps, pe] of pointRes) {
+      const pb = body.slice(ps + 2, pe);
+      if (pb.length >= 2) {
+        const x = parseNumber(pb[0]); const y = parseNumber(pb[1]);
+        if (Number.isFinite(x) && Number.isFinite(y)) vias.push({ x, y, padstack });
+      }
+    }
+  }
+  return vias;
+}
+
+function extractWiringWiresFromTokens(tokens: string[]): WireSegment[] {
+  const segs: WireSegment[] = [];
+  const wireRes = findChildrenByToken(tokens, 'wire');
+  for (const [ws, we] of wireRes) {
+    const body = tokens.slice(ws + 2, we);
+    let wireLayer = '';
+    for (const t of body) { if (t !== '(' && t !== ')') { wireLayer = t.replace(/"/g, ''); break; } }
+    // 找 path 子节点
+    const pathRes = findChildrenByToken(body, 'path', 0, body.length);
+    for (const [ps, pe] of pathRes) {
+      const pb = body.slice(ps + 2, pe);
+      let pathLayer = wireLayer;
+      let startIdx = 0;
+      if (pb.length >= 2 && !Number.isNaN(parseNumber(pb[1]))) {
+        pathLayer = pb[0].replace(/"/g, '');
+        startIdx = 1;
+      } else if (pb.length >= 1 && pb[0].startsWith('"')) {
+        pathLayer = pb[0].replace(/"/g, '');
+        startIdx = 1;
+      }
+      const pts: { x: number; y: number }[] = [];
+      for (let i = startIdx; i + 1 < pb.length; i += 2) {
+        const x = parseNumber(pb[i]); const y = parseNumber(pb[i + 1]);
+        if (Number.isFinite(x) && Number.isFinite(y)) pts.push({ x, y });
+        else break;
+      }
+      if (pts.length >= 2) {
+        for (let i = 0; i + 1 < pts.length; i++) {
+          segs.push({ x1: pts[i].x, y1: pts[i].y, x2: pts[i + 1].x, y2: pts[i + 1].y, layer: pathLayer });
+        }
+      }
+    }
+  }
+  return segs;
+}
+
 // ---- 主解析 ----
 async function parseBoard(dsnText: string): Promise<BoardData> {
   const warnings: string[] = [];
-
-  // 1. 尝试 dsnts 结构化解析
   let root: any = null;
   let dsntsOk = false;
   try {
@@ -98,15 +201,26 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
     warnings.push(`dsnts 解析失败（${e.message}），使用文本兜底解析`);
   }
 
-  // ---- 两种路径 ----
   const boundary: { x: number; y: number }[] = [];
   const components: ComponentInstance[] = [];
-  const wires: BoardData['wires'] = [];
+  const wires: WireSegment[] = [];
+  const vias: ViaPoint[] = [];
+  const padstacks: Record<string, PadstackDef> = {};
+  const layerSet = new Set<string>();
   let unit: string | undefined;
 
+  // tokenizer 兜底总是跑一遍——为了 via 坐标和可能遗漏的 wire
+  const tokens = tokenizeSexpr(dsnText);
+  const unitToks = extractWrappingToken(tokens, 'unit');
+  if (unitToks.length > 0) unit = String(unitToks[0]).replace(/"/g, '');
+  viaLoop: {
+    const tokenVias = extractViasFromTokens(tokens);
+    for (const v of tokenVias) vias.push(v);
+  }
+  const tokenWires = extractWiringWiresFromTokens(tokens);
+
   if (dsntsOk && root) {
-    // dsnts 路径
-    unit = root.unit as string | undefined;
+    unit = unit ?? root.unit;
     const structure = root.structure;
     const placement = root.placement;
     const library = root.library;
@@ -115,7 +229,6 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
     if (!structure) warnings.push('缺少 structure section（板框/层定义）');
     if (!placement) warnings.push('缺少 placement section（器件贴装位置）');
     if (!library) warnings.push('缺少 library section（器件封装/焊盘）');
-    if (!wiring) { /* wiring 本来就是可选的，不警告 */ }
 
     // boundary
     if (structure?.boundary) {
@@ -123,7 +236,36 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
       if (pts.length >= 2) boundary.push(...pts);
     }
 
-    // library image → 构建 imageId → FootprintShape 映射
+    // layers（从 structure._layers 拿定义的层，从 wire 里引用的层补全）
+    for (const l of (structure?._layers ?? [])) {
+      const name = l._layerName ?? l.layerName ?? '';
+      if (name) layerSet.add(name);
+    }
+    for (const w of tokenWires) if (w.layer) layerSet.add(w.layer);
+
+    // padstacks
+    for (const ps of (library?._padstacks ?? [])) {
+      const id: string = ps._padstackId ?? ps.padstackId ?? '';
+      if (!id) continue;
+      const shapes: PadstackDef['shapes'] = [];
+      for (const s of (ps._shapes ?? ps.shapes ?? [])) {
+        // dsnts shape 不暴露 radius/rect 参数，后续从 tokenizer 兜底补
+        const children = typeof s.getChildren === 'function' ? s.getChildren() : (s._otherChildren ?? s.otherChildren ?? []);
+        let type = 'circle', radius: number | undefined, w: number | undefined, h: number | undefined;
+        if (Array.isArray(children)) {
+          for (const c of children) {
+            if (typeof c !== 'object') continue;
+            const nums = (JSON.stringify(c).match(/"([\-\d.e]+)"/g) ?? []).map((s) => Number(s.slice(1, -1)));
+            if (c.token === 'circle') { type = 'circle'; if (nums.length > 0) radius = nums[0]; }
+            else if (c.token === 'rect') { type = 'rect'; if (nums.length >= 2) { w = nums[0]; h = nums[1]; } }
+          }
+        }
+        shapes.push({ type, radius, w, h });
+      }
+      padstacks[id] = { id, shapes };
+    }
+
+    // library images
     const imageMap = new Map<string, FootprintShape>();
     const images: any[] = library?.images ?? [];
     for (const img of images) {
@@ -131,141 +273,146 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
       if (!id) continue;
       const shape: FootprintShape = { outlinePoints: [], pins: [] };
       for (const p of (img.pins ?? [])) {
-        shape.pins.push({ x: p.x ?? 0, y: p.y ?? 0, padstackId: p.padstackId, pinId: p.pinId });
+        let x: number | undefined, y: number | undefined, pinId: string | undefined, padstackId: string | undefined;
+        if (typeof p === 'string') {
+          const parsed = parsePinString(p);
+          if (parsed) { x = parsed.x; y = parsed.y; pinId = parsed.pinId; padstackId = parsed.padstackId; }
+        } else if (p && typeof p === 'object') {
+          x = p.x ?? p._x; y = p.y ?? p._y; pinId = p.pinId ?? p._pinId; padstackId = p.padstackId ?? p._padstackId;
+        }
+        if (x !== undefined && y !== undefined) shape.pins.push({ x, y, pinId, padstackId });
       }
       for (const o of (img.outlines ?? [])) {
-        const paths = extractPathsFromChildrenDsnts(o.otherChildren);
-        for (const path of paths) shape.outlinePoints.push(path);
+        if (typeof o === 'string') {
+          const pts = parseOutlineString(o);
+          if (pts.length >= 2) shape.outlinePoints.push(pts);
+        } else {
+          const paths = extractPathsFromChildrenDsnts(
+            typeof o?.getChildren === 'function' ? o.getChildren() : (o?.otherChildren ?? o?._otherChildren ?? [])
+          );
+          for (const path of paths) shape.outlinePoints.push(path);
+        }
       }
       imageMap.set(id, shape);
     }
 
-    // placement components
+    // placement
     const comps: any[] = placement?.components ?? [];
     for (const comp of comps) {
-      const imageId: string = comp.imageId ?? '';
-      const places: any[] = comp.places ?? [];
+      const imageId: string = comp.imageId ?? comp._imageId ?? '';
+      const places: any[] = comp.places ?? comp._places ?? [];
       for (const place of places) {
-        const refdes: string = place.componentRef ?? imageId ?? '';
+        const refdes: string = place.componentRef ?? place._componentRef ?? imageId ?? '';
         if (!refdes) continue;
+        const sideRaw = String(place.side ?? place._side ?? '').toLowerCase();
+        const isBack = /\.(b|bottom|back)$/.test(sideRaw) || sideRaw === 'back' || sideRaw === 'bottom';
         components.push({
           refdes,
-          x: place.x ?? 0,
-          y: place.y ?? 0,
-          side: (place.side as 'front' | 'back') ?? 'front',
-          rotation: place.rotation ?? 0,
+          x: place.x ?? place._x ?? 0,
+          y: place.y ?? place._y ?? 0,
+          side: isBack ? 'back' : 'front',
+          rotation: place.rotation ?? place._rotation ?? 0,
           image: imageMap.get(imageId) ?? null,
         });
       }
     }
 
-    // wiring
-    const ws: any[] = wiring?.wires ?? [];
+    // wiring wires（dsnts 把 path 扔 _otherChildren）
+    const ws: any[] = wiring?.wires ?? wiring?._wires ?? [];
     for (const w of ws) {
-      const layer = w.layer as string | undefined;
-      const width = w.width as number | undefined;
-      const paths = w.paths;
-      if (!Array.isArray(paths)) continue;
-      for (const p of paths) {
-        const coords: number[] = p.coordinates ?? [];
-        for (let i = 0; i + 3 < coords.length; i += 2) {
-          wires.push({
-            x1: coords[i], y1: coords[i + 1],
-            x2: coords[i + 2], y2: coords[i + 3],
-            layer, width,
-          });
+      const wireLayer = w.layer ?? w._netId ?? '';
+      const pathCandidates = [
+        ...(w.paths ?? []),
+        ...(w._otherChildren ?? w.otherChildren ?? []).filter((c: any) => c && c.token === 'path'),
+      ];
+      for (const p of pathCandidates) {
+        const pathLayer = p.layer ?? p._layer ?? wireLayer;
+        const coords: number[] = p.coordinates ?? p._coordinates ?? [];
+        const skipFirst = (p.width !== undefined || p._width !== undefined);
+        const pts = coordPairs(coords, skipFirst);
+        if (pts.length >= 2) {
+          if (pathLayer) layerSet.add(pathLayer);
+          for (let i = 0; i + 1 < pts.length; i++) {
+            wires.push({
+              x1: pts[i].x, y1: pts[i].y,
+              x2: pts[i + 1].x, y2: pts[i + 1].y,
+              layer: pathLayer,
+            });
+          }
         }
       }
     }
-  } else {
-    // 兜底：手写 S-expr tokenizer
-    const tokens = tokenizeSexpr(dsnText);
-    // unit
-    const unitTokens = extractWrappingToken(tokens, 'unit');
-    if (unitTokens.length > 0) unit = String(unitTokens[0]).replace(/"/g, '');
 
-    // boundary path
+    // 如果 dsnts 没吐 wire，用 tokenizer 的兜底
+    if (wires.length === 0 && tokenWires.length > 0) {
+      wires.push(...tokenWires);
+      for (const w of tokenWires) if (w.layer) layerSet.add(w.layer);
+    }
+  } else {
+    // 纯兜底
     const bdRes = findChildrenByToken(tokens, 'boundary');
     if (bdRes.length > 0) {
-      const [, bdEnd] = bdRes[0];
       const pathsInBoundary = findChildrenByToken(tokens, 'path', bdRes[0][0]);
       for (const [ps, pe] of pathsInBoundary) {
         const body = tokens.slice(ps + 2, pe);
-        // 跳过 layer + width（前两个非坐标 token），再从第一个数字开始读偶数序列
         let startIdx = 0;
-        // path 的格式：(path <layer> <width> <x1> <y1> ...)
-        // layer 是非数字字符串，width 是数字
-        if (body.length >= 2 && !Number.isNaN(parseNumber(body[1]))) {
-          startIdx = 2; // 跳过 layer + width
-        } else if (body.length >= 1 && body[0].startsWith('"')) {
-          startIdx = 1;
-        }
+        if (body.length >= 2 && !Number.isNaN(parseNumber(body[1]))) startIdx = 2;
+        else if (body.length >= 1 && body[0].startsWith('"')) startIdx = 1;
         const coords: { x: number; y: number }[] = [];
         for (let i = startIdx; i + 1 < body.length; i += 2) {
           const x = parseNumber(body[i]); const y = parseNumber(body[i + 1]);
-          if (Number.isFinite(x) && Number.isFinite(y)) coords.push({ x, y });
-          else break;
+          if (Number.isFinite(x) && Number.isFinite(y)) coords.push({ x, y }); else break;
         }
-        if (coords.length >= 2 && coords.length % 2 === 0 && boundary.length === 0) {
-          boundary.push(...coords);
-        }
-        break; // 只用第一个 boundary path
+        if (coords.length >= 2 && boundary.length === 0) boundary.push(...coords);
+        break;
       }
     }
 
-    // placement → component → places
     const placeRes = findChildrenByToken(tokens, 'placement');
     if (placeRes.length > 0) {
       const [ps, pe] = placeRes[0];
       const compRes = findChildrenByToken(tokens, 'component', ps);
       for (const [cs, ce] of compRes) {
-        // 只在这个 component 的范围内扫
         if (ce > pe) break;
         const compBody = tokens.slice(cs + 2, ce);
         if (compBody.length === 0) continue;
         const imageId = String(compBody[0]).replace(/"/g, '');
-        // 找内部的 (place ...)
         const innerPlaces = findChildrenByToken(tokens, 'place', cs).filter(([s]) => s < ce);
         for (const [pls, ple] of innerPlaces) {
           const placeBody = tokens.slice(pls + 2, ple);
-          // place 格式: (place <refdes> <x> <y> <side> <rotation>)
-          // 也可能是 (place "U1" 200 300 front 0)
           if (placeBody.length < 3) continue;
           const refdes = String(placeBody[0]).replace(/"/g, '');
-          const x = parseNumber(placeBody[1]);
-          const y = parseNumber(placeBody[2]);
-          const side: 'front' | 'back' = String(placeBody[3] ?? 'front').replace(/"/g, '') as any;
-          const rotation = parseNumber(placeBody[4]);
-          components.push({
-            refdes: refdes || imageId,
-            x, y, side, rotation, image: null,
-          });
+          const x = parseNumber(placeBody[1]); const y = parseNumber(placeBody[2]);
+          components.push({ refdes: refdes || imageId, x, y, side: 'front', rotation: 0, image: null });
         }
       }
     }
+
+    wires.push(...tokenWires);
+    for (const w of tokenWires) if (w.layer) layerSet.add(w.layer);
+  }
+
+  // 构建 layers 列表
+  const layers: BoardLayer[] = [];
+  for (const name of Array.from(layerSet)) {
+    if (!name) continue;
+    const { color, alpha } = layerColor(name);
+    layers.push({ name, type: '', color, alpha });
   }
 
   const scale = getUnitToPx(unit);
-
-  // 空状态检测
-  if (components.length === 0 && boundary.length === 0 && wires.length === 0) {
+  if (components.length === 0 && boundary.length === 0 && wires.length === 0 && vias.length === 0) {
     warnings.push('文件中未识别到任何有效图形数据');
   }
 
-  return { boundary, components, wires, dsnUnit: unit ?? 'mil', unitScale: scale, warnings };
+  return { boundary, components, wires, vias, padstacks, layers, dsnUnit: unit ?? 'mil', unitScale: scale, warnings };
 }
 
 function extractBoundaryPointsFromDsnts(bd: any): { x: number; y: number }[] {
-  // boundary.paths / boundary.rects / otherChildren
   const all: { x: number; y: number }[][] = [];
   for (const p of bd.paths ?? []) {
-    if (Array.isArray(p.coordinates) && p.coordinates.length >= 4 && p.coordinates.length % 2 === 0) {
-      const pts: { x: number; y: number }[] = [];
-      for (let i = 0; i < p.coordinates.length; i += 2) {
-        pts.push({ x: Number(p.coordinates[i]), y: Number(p.coordinates[i + 1]) });
-      }
-      all.push(pts);
-    }
+    const pts = coordPairs(p.coordinates, p?.width !== undefined);
+    if (pts.length >= 2) all.push(pts);
   }
   for (const r of bd.rects ?? []) {
     if (r.x1 !== undefined && r.y1 !== undefined && r.x2 !== undefined && r.y2 !== undefined) {
@@ -278,41 +425,40 @@ function extractBoundaryPointsFromDsnts(bd: any): { x: number; y: number }[] {
     }
   }
   if (all.length === 0) {
-    const others = extractPathsFromChildrenDsnts(bd.otherChildren);
+    const others = extractPathsFromChildrenDsnts(
+      typeof bd.getChildren === 'function' ? bd.getChildren() : (bd.otherChildren ?? bd._otherChildren ?? [])
+    );
     for (const o of others) all.push(o);
   }
   return all[0] ?? [];
 }
-
 function extractPathsFromChildrenDsnts(children: any): { x: number; y: number }[][] {
   const result: { x: number; y: number }[][] = [];
   if (!Array.isArray(children)) return result;
   for (const c of children) {
-    if (!c || typeof c !== 'object') continue;
-    // path
-    if (Array.isArray(c.coordinates) && c.coordinates.length >= 4 && c.coordinates.length % 2 === 0) {
-      const pts: { x: number; y: number }[] = [];
-      for (let i = 0; i < c.coordinates.length; i += 2) {
-        pts.push({ x: Number(c.coordinates[i]), y: Number(c.coordinates[i + 1]) });
-      }
+    if (!c) continue;
+    if (typeof c === 'string') {
+      const pts = parseOutlineString(c);
       if (pts.length >= 2) result.push(pts);
       continue;
     }
-    // rect
-    if (c.x1 !== undefined && c.x2 !== undefined) {
+    if (typeof c !== 'object') continue;
+    if (Array.isArray(c.coordinates) || Array.isArray(c._coordinates)) {
+      const coords = c.coordinates ?? c._coordinates;
+      const skipFirst = (c.width !== undefined || c._width !== undefined);
+      const pts = coordPairs(coords, skipFirst);
+      if (pts.length >= 2) result.push(pts);
+      continue;
+    }
+    if (c.x1 !== undefined && c.x2 !== undefined && c.y1 !== undefined && c.y2 !== undefined) {
       result.push([
-        { x: Number(c.x1), y: Number(c.y1) },
-        { x: Number(c.x2), y: Number(c.y1) },
-        { x: Number(c.x2), y: Number(c.y2) },
-        { x: Number(c.x1), y: Number(c.y2) },
+        { x: Number(c.x1), y: Number(c.y1) }, { x: Number(c.x2), y: Number(c.y1) },
+        { x: Number(c.x2), y: Number(c.y2) }, { x: Number(c.x1), y: Number(c.y2) },
       ]);
       continue;
     }
-    // 递归
-    const inner = c.getChildren ? c.getChildren() : (c.children ?? null);
-    if (Array.isArray(inner)) {
-      for (const sub of extractPathsFromChildrenDsnts(inner)) result.push(sub);
-    }
+    const inner = typeof c.getChildren === 'function' ? c.getChildren() : (c.children ?? c.otherChildren ?? c._otherChildren ?? null);
+    if (Array.isArray(inner)) for (const sub of extractPathsFromChildrenDsnts(inner)) result.push(sub);
   }
   return result;
 }
@@ -324,7 +470,7 @@ function toPx(x: number, y: number, scale: number): { x: number; y: number } {
 
 function drawBoard(g: PIXI.Graphics, data: BoardData): void {
   const s = data.unitScale;
-  g.beginFill(0x1b2a3a, 1);
+  g.beginFill(0x1e1e1e, 1);
   if (data.boundary.length >= 2) {
     g.lineStyle(1.5, 0x42a5f5, 1);
     const first = toPx(data.boundary[0].x, data.boundary[0].y, s);
@@ -335,12 +481,11 @@ function drawBoard(g: PIXI.Graphics, data: BoardData): void {
     }
     g.closePath();
   } else {
-    // 无板框 → 画一个占位背景（不 fill 整个世界，让 user 看到"缺失"）
     g.beginHole();
-    g.moveTo(-5000, -5000);
-    g.lineTo(5000, -5000);
-    g.lineTo(5000, 5000);
-    g.lineTo(-5000, 5000);
+    g.moveTo(-50000, -50000);
+    g.lineTo(50000, -50000);
+    g.lineTo(50000, 50000);
+    g.lineTo(-50000, 50000);
     g.closePath();
     g.endHole();
     return;
@@ -348,17 +493,13 @@ function drawBoard(g: PIXI.Graphics, data: BoardData): void {
   g.endFill();
 }
 
-function drawWires(g: PIXI.Graphics, wires: BoardData['wires'], scale: number): void {
-  const layerColors: Record<string, number> = {
-    'F.Cu': 0xff6b6b, 'B.Cu': 0xff6b6b,
-    'In1.Cu': 0xffd93d, 'In2.Cu': 0xffd93d,
-    'In3.Cu': 0xffd93d, 'In4.Cu': 0xffd93d,
-    'F.Mask': 0x666666, 'B.Mask': 0x666666,
-  };
+function drawWires(g: PIXI.Graphics, wires: WireSegment[], scale: number, enabledLayers: Set<string>): void {
   for (const w of wires) {
-    const color = layerColors[w.layer ?? ''] ?? 0xaaaaaa;
-    const wPx = Math.max(0.5, (w.width ?? 10) * scale);
-    g.lineStyle(wPx, color, 0.8);
+    const layerName = w.layer ?? '';
+    if (layerName && !enabledLayers.has(layerName)) continue;
+    const { color, alpha } = layerColor(layerName);
+    const wPx = Math.max(0.5, (w.width ?? 10) * scale * 0.1);
+    g.lineStyle(wPx, color, alpha);
     const a = toPx(w.x1, w.y1, scale);
     const b = toPx(w.x2, w.y2, scale);
     g.moveTo(a.x, a.y);
@@ -366,7 +507,23 @@ function drawWires(g: PIXI.Graphics, wires: BoardData['wires'], scale: number): 
   }
 }
 
-function drawComponent(container: PIXI.Container, comp: ComponentInstance, scale: number): void {
+function drawVias(g: PIXI.Graphics, vias: ViaPoint[], scale: number, enabled: boolean): void {
+  if (!enabled) return;
+  for (const v of vias) {
+    const p = toPx(v.x, v.y, scale);
+    // via 外环（金属）+ 内环（孔）
+    g.beginFill(0x66aaff, 0.85);
+    g.drawCircle(p.x, p.y, 4 * scale * 0.1);
+    g.endFill();
+    g.beginFill(0x1e1e1e, 1);
+    g.drawCircle(p.x, p.y, 2.5 * scale * 0.1);
+    g.endFill();
+    g.lineStyle(1, 0x66aaff, 0.9);
+    g.drawCircle(p.x, p.y, 4 * scale * 0.1);
+  }
+}
+
+function drawComponent(container: PIXI.Container, comp: ComponentInstance, scale: number, padstacks: Record<string, PadstackDef>): void {
   const cx = comp.x * scale;
   const cy = -comp.y * scale;
   const radians = (-comp.rotation * Math.PI) / 180;
@@ -378,11 +535,10 @@ function drawComponent(container: PIXI.Container, comp: ComponentInstance, scale
   node.rotation = radians;
 
   const g = new PIXI.Graphics();
-  const defaultBox = 40; // mil
+  const defaultBox = 40;
   let halfW = defaultBox, halfH = defaultBox;
 
   if (comp.image) {
-    // 有 image → 从 pins/outline 估算尺寸
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
     const pts: { x: number; y: number }[] = [];
     for (const path of comp.image.outlinePoints) for (const p of path) pts.push(p);
@@ -397,25 +553,27 @@ function drawComponent(container: PIXI.Container, comp: ComponentInstance, scale
     halfW = Math.max(halfW, defaultBox / 2); halfH = Math.max(halfH, defaultBox / 2);
   }
 
-  // body box
   const wPx = halfW * 2 * scale;
   const hPx = halfH * 2 * scale;
-  g.beginFill(bodyColor, comp.image ? 0.6 : 0.35); // 没 image 的话透明度低一点表示占位
+  g.beginFill(bodyColor, comp.image ? 0.6 : 0.35);
   g.lineStyle(comp.image ? 1 : 1.5, bodyColor, 1);
   g.drawRect(-halfW * scale, -halfH * scale, wPx, hPx);
   g.endFill();
 
-  // 对齐标记（组件有 image 时的 pin 点）
   if (comp.image) {
     for (const pin of comp.image.pins) {
       const px = pin.x * scale;
       const py = -pin.y * scale;
+      const ps = pin.padstackId ? padstacks[pin.padstackId] : null;
+      let rMil = 10; // 默认 10 mil 半径
+      if (ps?.shapes?.[0]?.radius) rMil = ps.shapes[0].radius;
       g.beginFill(0xffeb99, 1);
-      g.drawCircle(px, py, 2);
+      g.drawCircle(px, py, rMil * scale);
       g.endFill();
+      g.lineStyle(0.5, 0x333333, 0.6);
+      g.drawCircle(px, py, rMil * scale);
     }
   } else {
-    // 没 image → 画一个小点标记中心方向
     g.beginFill(0xffffff, 0.6);
     g.drawCircle(0, 0, 1.5);
     g.endFill();
@@ -423,7 +581,6 @@ function drawComponent(container: PIXI.Container, comp: ComponentInstance, scale
 
   node.addChild(g);
 
-  // refdes 标签
   const text = new PIXI.Text(comp.refdes || '?', {
     fill: isBack ? 0xb3d4ff : 0xd6ffd6,
     fontSize: 10,
@@ -448,9 +605,77 @@ function showWarnBanner(wrap: HTMLElement, warnings: string[]): HTMLDivElement {
   `;
   banner.textContent = '⚠ ' + warnings.join('\n⚠ ');
   wrap.appendChild(banner);
-  // 8 秒后自动消失
   setTimeout(() => { banner.remove(); }, 8000);
   return banner;
+}
+
+// ---- Layer 切换 UI ----
+function createLayerPanel(wrap: HTMLElement, layers: BoardLayer[], onChange: (enabled: Set<string>, viasOn: boolean) => void): HTMLDivElement {
+  const panel = document.createElement('div');
+  panel.style.cssText = `
+    position:absolute;top:10px;right:10px;z-index:30;
+    background:rgba(30,30,30,0.88);backdrop-filter:blur(6px);
+    border:1px solid #444;border-radius:8px;padding:8px 12px;
+    font-family:monospace;font-size:12px;color:#ccc;user-select:none;
+    min-width:140px;max-height:80vh;overflow-y:auto;
+    box-shadow:0 4px 12px rgba(0,0,0,0.5);
+  `;
+  panel.innerHTML = `<div style="font-weight:600;color:#eee;margin-bottom:6px;">📐 层可见性</div>`;
+
+  const enabled = new Set<string>(layers.map(l => l.name));
+  let viasOn = true;
+
+  // Layer checkbox
+  for (const layer of layers) {
+    const row = document.createElement('label');
+    row.style.cssText = 'display:flex;align-items:center;gap:6px;padding:3px 0;cursor:pointer;white-space:nowrap;';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox'; cb.checked = true;
+    cb.style.margin = '0';
+    const swatch = document.createElement('span');
+    swatch.style.cssText = `display:inline-block;width:12px;height:12px;border-radius:2px;background:#${layer.color.toString(16).padStart(6,'0')};border:1px solid #555;flex-shrink:0;`;
+    const lbl = document.createElement('span'); lbl.textContent = layer.name;
+    lbl.style.fontSize = '11px';
+    row.appendChild(cb); row.appendChild(swatch); row.appendChild(lbl);
+    row.addEventListener('change', () => {
+      if (cb.checked) enabled.add(layer.name); else enabled.delete(layer.name);
+      onChange(enabled, viasOn);
+    });
+    panel.appendChild(row);
+  }
+
+  // Via checkbox
+  if (layers.length > 0 || true) {
+    const sep = document.createElement('div');
+    sep.style.cssText = 'height:1px;background:#333;margin:6px 0;';
+    panel.appendChild(sep);
+    const row = document.createElement('label');
+    row.style.cssText = 'display:flex;align-items:center;gap:6px;padding:3px 0;cursor:pointer;';
+    const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = true; cb.style.margin = '0';
+    const swatch = document.createElement('span');
+    swatch.style.cssText = 'display:inline-block;width:12px;height:12px;border-radius:6px;background:#66aaff;border:1px solid #555;flex-shrink:0;';
+    const lbl = document.createElement('span'); lbl.textContent = 'via 过孔'; lbl.style.fontSize = '11px';
+    row.appendChild(cb); row.appendChild(swatch); row.appendChild(lbl);
+    row.addEventListener('change', () => { viasOn = cb.checked; onChange(enabled, viasOn); });
+    panel.appendChild(row);
+  }
+
+  // 全选/全不选
+  const btnRow = document.createElement('div');
+  btnRow.style.cssText = 'display:flex;gap:4px;margin-top:6px;';
+  const mkBtn = (t: string, fn: () => void) => {
+    const b = document.createElement('button');
+    b.textContent = t;
+    b.style.cssText = 'flex:1;padding:3px 6px;background:#333;border:1px solid #555;border-radius:4px;color:#ccc;cursor:pointer;font-size:11px;font-family:monospace;';
+    b.addEventListener('click', fn);
+    return b;
+  };
+  btnRow.appendChild(mkBtn('全选', () => { enabled.clear(); layers.forEach(l => enabled.add(l.name)); Array.from(panel.querySelectorAll('input[type=checkbox]')).forEach(cb => cb.checked = true); onChange(enabled, viasOn); }));
+  btnRow.appendChild(mkBtn('全关', () => { enabled.clear(); Array.from(panel.querySelectorAll('input[type=checkbox]')).forEach(cb => cb.checked = ['via'].includes(cb.parentElement?.querySelector('span:last-child')?.textContent ?? '') || false); onChange(enabled, viasOn); }));
+  panel.appendChild(btnRow);
+
+  wrap.appendChild(panel);
+  return panel;
 }
 
 function showEmptyHint(wrap: HTMLElement, text: string): HTMLDivElement {
@@ -479,17 +704,24 @@ export default function DsnPreview(props: { dsnText: string }) {
   let resizeObs: ResizeObserver | null = null;
   let warnBanner: HTMLDivElement | null = null;
   let emptyHint: HTMLDivElement | null = null;
+  let layerPanel: HTMLDivElement | null = null;
+
+  // 渲染状态
+  let boardData: BoardData | null = null;
+  let enabledLayers = new Set<string>();
+  let viasOn = true;
 
   function clearOverlays() {
     warnBanner?.remove(); warnBanner = null;
     emptyHint?.remove(); emptyHint = null;
+    layerPanel?.remove(); layerPanel = null;
   }
-
   function destroy() {
     clearOverlays();
     if (resizeObs) { resizeObs.disconnect(); resizeObs = null; }
     if (app) { app.destroy(true); app = null; }
     viewport = null;
+    boardData = null;
   }
 
   function initPixi() {
@@ -499,10 +731,12 @@ export default function DsnPreview(props: { dsnText: string }) {
 
     app = new PIXI.Application({
       width: w, height: h,
-      background: 0x1e1e1e,
+      backgroundColor: 0x1e1e1e,
       antialias: true,
       resolution: window.devicePixelRatio || 1,
       autoDensity: true,
+      clearBeforeRender: true,
+      preserveDrawingBuffer: true,
     });
     app.view.style.width = '100%';
     app.view.style.height = '100%';
@@ -521,6 +755,39 @@ export default function DsnPreview(props: { dsnText: string }) {
       .pinch();
   }
 
+  function rerenderLayers() {
+    if (!app || !viewport || !boardData) return;
+    viewport.removeChildren();
+
+    // 板框
+    const boardLayer = new PIXI.Container();
+    const bd = new PIXI.Graphics();
+    drawBoard(bd, boardData);
+    boardLayer.addChild(bd);
+    viewport.addChild(boardLayer);
+
+    // 过孔
+    const viaLayer = new PIXI.Container();
+    const vg = new PIXI.Graphics();
+    drawVias(vg, boardData.vias, boardData.unitScale, viasOn);
+    viaLayer.addChild(vg);
+    viewport.addChild(viaLayer);
+
+    // 布线
+    const wiresContainer = new PIXI.Container();
+    const wg = new PIXI.Graphics();
+    drawWires(wg, boardData.wires, boardData.unitScale, enabledLayers);
+    wiresContainer.addChild(wg);
+    viewport.addChild(wiresContainer);
+
+    // 器件
+    const compLayer = new PIXI.Container();
+    for (const comp of boardData.components) {
+      drawComponent(compLayer, comp, boardData.unitScale, boardData.padstacks);
+    }
+    viewport.addChild(compLayer);
+  }
+
   async function render() {
     if (!app || !viewport) return;
     viewport.removeChildren();
@@ -528,43 +795,61 @@ export default function DsnPreview(props: { dsnText: string }) {
 
     try {
       const data = await parseBoard(props.dsnText ?? '');
+      boardData = data;
+      enabledLayers = new Set(data.layers.map(l => l.name));
+      viasOn = true;
 
       if (data.warnings.length > 0) {
         warnBanner = showWarnBanner(wrap, data.warnings);
       }
 
-      // 空状态
-      if (data.boundary.length === 0 && data.components.length === 0 && data.wires.length === 0) {
+      if (data.boundary.length === 0 && data.components.length === 0 && data.wires.length === 0 && data.vias.length === 0) {
         emptyHint = showEmptyHint(wrap, '未找到可渲染的图形数据');
         return;
       }
 
-      const boardLayer = new PIXI.Container();
-      const wiresLayer = new PIXI.Container();
-      const compLayer = new PIXI.Container();
+      // Layer 切换面板
+      if (data.layers.length > 0 || data.vias.length > 0) {
+        layerPanel = createLayerPanel(wrap, data.layers, (set, v) => {
+          enabledLayers = set; viasOn = v; rerenderLayers();
+        });
+      }
 
+      // 板框
+      const boardLayer = new PIXI.Container();
       const bg = new PIXI.Graphics();
       bg.beginFill(0x1e1e1e, 1);
       bg.drawRect(-50000, -50000, 100000, 100000);
       bg.endFill();
       boardLayer.addChild(bg);
-
       const bd = new PIXI.Graphics();
       drawBoard(bd, data);
       boardLayer.addChild(bd);
-
-      if (data.wires.length > 0) {
-        const wg = new PIXI.Graphics();
-        drawWires(wg, data.wires, data.unitScale);
-        wiresLayer.addChild(wg);
-      }
-
-      for (const comp of data.components) {
-        drawComponent(compLayer, comp, data.unitScale);
-      }
-
       viewport.addChild(boardLayer);
-      viewport.addChild(wiresLayer);
+
+      // 过孔
+      if (data.vias.length > 0) {
+        const viaLayer = new PIXI.Container();
+        const vg = new PIXI.Graphics();
+        drawVias(vg, data.vias, data.unitScale, true);
+        viaLayer.addChild(vg);
+        viewport.addChild(viaLayer);
+      }
+
+      // 布线
+      if (data.wires.length > 0) {
+        const wiresContainer = new PIXI.Container();
+        const wg = new PIXI.Graphics();
+        drawWires(wg, data.wires, data.unitScale, enabledLayers);
+        wiresContainer.addChild(wg);
+        viewport.addChild(wiresContainer);
+      }
+
+      // 器件
+      const compLayer = new PIXI.Container();
+      for (const comp of data.components) {
+        drawComponent(compLayer, comp, data.unitScale, data.padstacks);
+      }
       viewport.addChild(compLayer);
 
       // 自动 fit
@@ -579,6 +864,8 @@ export default function DsnPreview(props: { dsnText: string }) {
       };
       accumulate(data.boundary);
       accumulate(data.components.map(c => ({ x: c.x, y: c.y })));
+      accumulate(data.wires.map(w => ({ x: w.x1, y: w.y1 })));
+      accumulate(data.vias.map(v => ({ x: v.x, y: v.y })));
 
       if (isFinite(minX) && (maxX - minX) > 1 && (maxY - minY) > 1) {
         viewport.fit(true, maxX - minX, maxY - minY);
@@ -610,3 +897,13 @@ export default function DsnPreview(props: { dsnText: string }) {
 
 (window as any).__DSH_CLIENT_COMPONENTS__ = (window as any).__DSH_CLIENT_COMPONENTS__ || {};
 (window as any).__DSH_CLIENT_COMPONENTS__['dsn-preview'] = DsnPreview;
+
+(window as any).DSH_DSN_PREVIEW = (opts: { dsnText: string; container?: string | HTMLElement }) => {
+  const container = typeof opts.container === 'string'
+    ? document.querySelector(opts.container) ?? document.getElementById('app')
+    : opts.container ?? document.getElementById('app');
+  if (!container) { console.error('[dsn-preview] no container found'); return null; }
+  const wrap = DsnPreview({ dsnText: opts.dsnText });
+  container.appendChild(wrap);
+  return wrap;
+};

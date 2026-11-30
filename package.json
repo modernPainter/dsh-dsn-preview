@@ -3,19 +3,29 @@
   "version": "0.1.0",
   "type": "module",
   "main": "lib/host.js",
+  "exports": {
+    ".": { "default": "./lib/host.js" },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
   "files": [
     "lib/host.js",
     "lib/client.js",
-    "cordis.patch.yml"
+    "cordis.patch.yml",
+    "package.json"
   ],
   "scripts": {
     "build": "node build.mjs"
   },
   "dsh": {
     "bundle": {
-      "patch": "cordis.patch.yml",
-      "client": "lib/client.js"
+      "patch": "cordis.patch.yml"
     }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/dsh-host-webserver": "*",
+    "@deepseek-ai/dsh-tools": "*"
   },
   "dependencies": {
     "dsnts": "^0.1.12",
