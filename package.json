@@ -1,0 +1,29 @@
+{
+  "name": "@huaqiu/dsh-dsn-preview",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "lib/host.js",
+  "files": [
+    "lib/host.js",
+    "lib/client.js",
+    "cordis.patch.yml"
+  ],
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "cordis.patch.yml",
+      "client": "lib/client.js"
+    }
+  },
+  "dependencies": {
+    "dsnts": "^0.1.12",
+    "pixi.js": "7.4.2",
+    "pixi-viewport": "^5.1.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.0",
+    "typescript": "^5.3.0"
+  }
+}
