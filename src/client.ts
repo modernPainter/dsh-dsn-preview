@@ -90,19 +90,31 @@ function getUnitToPx(unit: string | undefined): number {
 function parseNumber(v: unknown): number { const n = Number(v); return Number.isFinite(n) ? n : 0; }
 
 // layer → {color, alpha} 映射（按名字前缀分类）
-const LAYER_COLOR_MAP: Array<{ match: RegExp; color: number; alpha: number }> = [
-  { match: /^F\.Cu|TOP|top_copper/i,       color: 0xff5a5a, alpha: 0.9 },
-  { match: /^B\.Cu|BOTTOM|bottom_copper/i, color: 0x5aaaff, alpha: 0.9 },
-  { match: /^In\d*\.Cu|INNER/i, color: 0xffd93d, alpha: 0.85 },
-  { match: /SilkScreen|SILK|top_silkscreen|bottom_silkscreen/i,  color: 0xffffff, alpha: 0.75 },
-  { match: /SolderMask|MASK|top_mask|bottom_mask/i,  color: 0x66cc66, alpha: 0.55 },
-  { match: /Paste|PASTE/i,      color: 0xffcc66, alpha: 0.6 },
-  { match: /KeepOut|KEEP/i,     color: 0xff33ff, alpha: 0.6 },
-  { match: /Drill|DRD/i,        color: 0x999999, alpha: 0.7 },
+// layer → 配色：wireAlpha 给布线（鲜艳饱和），fillAlpha 给铜皮（透明不挡线）
+const LAYER_COLOR_MAP: Array<{ match: RegExp; color: number; wireAlpha: number; fillAlpha: number }> = [
+  { match: /^F\.Cu|TOP|top_copper/i,       color: 0xff4040, wireAlpha: 0.95, fillAlpha: 0.2 },
+  { match: /^B\.Cu|BOTTOM|bottom_copper/i, color: 0x4080ff, wireAlpha: 0.95, fillAlpha: 0.2 },
+  // 每个内层独立配色（最多支持 In1~In8）
+  { match: /\bIn1\.Cu\b/i, color: 0x8040ff, wireAlpha: 0.92, fillAlpha: 0.18 },   // 紫
+  { match: /\bIn2\.Cu\b/i, color: 0x00cccc, wireAlpha: 0.92, fillAlpha: 0.18 },   // 青
+  { match: /\bIn3\.Cu\b/i, color: 0xffaa00, wireAlpha: 0.92, fillAlpha: 0.18 },   // 橙
+  { match: /\bIn4\.Cu\b/i, color: 0xff66cc, wireAlpha: 0.92, fillAlpha: 0.18 },   // 品红
+  { match: /\bIn5\.Cu\b/i, color: 0x40e0d0, wireAlpha: 0.92, fillAlpha: 0.18 },   // 绿松石
+  { match: /\bIn6\.Cu\b/i, color: 0xdcc060, wireAlpha: 0.92, fillAlpha: 0.18 },   // 金
+  { match: /\bIn7\.Cu\b/i, color: 0x708090, wireAlpha: 0.92, fillAlpha: 0.18 },   // 石板灰
+  { match: /\bIn8\.Cu\b/i, color: 0x9370db, wireAlpha: 0.92, fillAlpha: 0.18 },   // 淡紫
+  { match: /^In\d*\.Cu|INNER/i, color: 0xffcc00, wireAlpha: 0.9, fillAlpha: 0.18 }, // fallback 统一金黄
+  { match: /SilkScreen|SILK|top_silkscreen|bottom_silkscreen/i,  color: 0xffffff, wireAlpha: 0.85, fillAlpha: 0.3 },
+  { match: /SolderMask|MASK|top_mask|bottom_mask/i,  color: 0x4aaa4a, wireAlpha: 0.7, fillAlpha: 0.15 },
+  { match: /Paste|PASTE/i,      color: 0xffaa44, wireAlpha: 0.8, fillAlpha: 0.25 },
+  { match: /KeepOut|KEEP/i,     color: 0xff40ff, wireAlpha: 0.8, fillAlpha: 0.25 },
+  { match: /Drill|DRD/i,        color: 0xaaaaaa, wireAlpha: 0.7, fillAlpha: 0.5 },
 ];
-function layerColor(name: string): { color: number; alpha: number } {
-  for (const rule of LAYER_COLOR_MAP) if (rule.match.test(name)) return { color: rule.color, alpha: rule.alpha };
-  return { color: 0xbbbbbb, alpha: 0.8 };
+function layerColor(name: string, mode: 'wire' | 'fill' = 'wire'): { color: number; alpha: number } {
+  for (const rule of LAYER_COLOR_MAP) if (rule.match.test(name)) {
+    return { color: rule.color, alpha: mode === 'fill' ? rule.fillAlpha : rule.wireAlpha };
+  }
+  return { color: 0xbbbbbb, alpha: mode === 'fill' ? 0.2 : 0.85 };
 }
 
 function nearSegmentEndpoint(px: number, py: number, s: WireSegment, tol: number): boolean {
@@ -460,6 +472,8 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
       ];
       for (const p of pathCandidates) {
         const pathLayer = p.layer ?? p._layer ?? wireLayer;
+        // silkscreen/mask/signal/image 是封装 outline 虚拟层，跳过（不走 copper 渲染）
+        if (pathLayer && /^(silkscreen|silk|mask|signal|image)$/i.test(pathLayer)) continue;
         const coords: number[] = p.coordinates ?? p._coordinates ?? [];
         const pathWidth = p.width ?? p._width;
         // dsnts 已经把 width 和 coordinates 分离了，coordinates 里不含 width
@@ -493,6 +507,7 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
     ];
     for (const pp of polyCandidates) {
       const layer = pp.layer ?? pp._layer ?? pp.netId ?? '';
+      if (layer && /^(silkscreen|silk|mask|signal|image)$/i.test(layer)) continue;
       const points = extractPathsFromChildrenDsnts(
         typeof pp?.getChildren === 'function' ? pp.getChildren() : (pp?.otherChildren ?? pp?._otherChildren ?? [])
       );
@@ -501,9 +516,12 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
         if (layer) layerSet.add(layer);
       }
     }
-    // dsnts 没吐 poly，用 tokenizer 的
+    // dsnts 没吐 poly，用 tokenizer 的（跳过虚拟层）
     if (polys.length === 0) {
-      for (const p of tokenPolys) { polys.push(p); if (p.layer) layerSet.add(p.layer); }
+      for (const p of tokenPolys) {
+        if (p.layer && /^(silkscreen|silk|mask|signal|image)$/i.test(p.layer)) continue;
+        polys.push(p); if (p.layer) layerSet.add(p.layer);
+      }
     }
   } else {
     // 纯兜底
@@ -545,9 +563,17 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
       }
     }
 
-    wires.push(...tokenWires);
-    for (const w of tokenWires) if (w.layer) layerSet.add(w.layer);
-    for (const p of tokenPolys) { polys.push(p); if (p.layer) layerSet.add(p.layer); }
+    // 封装 outline 虚拟层（不走 copper 渲染，outline 会从 image 单独画）
+    const isSkipLayerPath = (ln?: string) => {
+      if (!ln) return false;
+      return /^(silkscreen|silk|mask|signal|image)$/i.test(ln);
+    };
+    wires.push(...tokenWires.filter(w => !isSkipLayerPath(w.layer)));
+    for (const w of tokenWires) if (w.layer && !isSkipLayerPath(w.layer)) layerSet.add(w.layer);
+    for (const p of tokenPolys) {
+      if (p.layer && isSkipLayerPath(p.layer)) continue;
+      polys.push(p); if (p.layer) layerSet.add(p.layer);
+    }
   }
 
   // 构建 layers 列表
@@ -564,6 +590,21 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
   }
 
   console.log('[dsn] PARSE STATS: boundary=', boundary.length, 'components=', components.length, 'wires=', wires.length, 'vias=', vias.length, 'polys=', polys.length, 'layers=', layers.length, 'unit=', unit, 'scale=', scale);
+  const wlMap: Record<string, number> = {};
+  for (const w of wires) { const ln = w.layer || '(empty)'; wlMap[ln] = (wlMap[ln] ?? 0) + 1; }
+  console.log('[dsn] WIRES BY LAYER:', JSON.stringify(wlMap));
+  const plMap: Record<string, number> = {};
+  for (const p of polys) { const ln = p.layer || '(empty)'; plMap[ln] = (plMap[ln] ?? 0) + 1; }
+  console.log('[dsn] POLYS BY LAYER:', JSON.stringify(plMap));
+  // 新增：检查每个组件的 outline 路径数
+  let totalOutlinePaths = 0, totalOutlinePoints = 0;
+  for (const c of components) if (c.image?.outlinePoints) {
+    totalOutlinePaths += c.image.outlinePoints.length;
+    for (const op of c.image.outlinePoints) totalOutlinePoints += op.length;
+  }
+  console.log('[dsn] COMPONENTS: totalOutlinePaths=', totalOutlinePaths, 'totalOutlinePoints=', totalOutlinePoints);
+  // 边界框路径数
+  console.log('[dsn] BOUNDARY path count=', boundary.length);
   if (boundary.length >= 2) {
     let bx1=Infinity,by1=Infinity,bx2=-Infinity,by2=-Infinity;
     for(const p of boundary){if(p.x<bx1)bx1=p.x;if(p.y<by1)by1=p.y;if(p.x>bx2)bx2=p.x;if(p.y>by2)by2=p.y;}
@@ -606,8 +647,12 @@ function extractBoundaryPointsFromDsnts(bd: any): { x: number; y: number }[] {
   }
   return all[0] ?? [];
 }
-function extractPathsFromChildrenDsnts(children: any): { x: number; y: number }[][] {
+// 封装 outline 虚拟层（跳过不走丝印渲染的层）
+const OUTLINE_SKIP_LAYER_RE = /^(silkscreen|silk|mask|signal|image)$/i;
+
+function extractPathsFromChildrenDsnts(children: any, opts?: { skipVirtualLayer?: boolean }): { x: number; y: number }[][] {
   const result: { x: number; y: number }[][] = [];
+  const skipVirtual = opts?.skipVirtualLayer ?? false;
   if (!Array.isArray(children)) return result;
   for (const c of children) {
     if (!c) continue;
@@ -617,6 +662,10 @@ function extractPathsFromChildrenDsnts(children: any): { x: number; y: number }[
       continue;
     }
     if (typeof c !== 'object') continue;
+    if (skipVirtual) {
+      const layer = c._layer ?? c.layer ?? '';
+      if (layer && OUTLINE_SKIP_LAYER_RE.test(layer)) continue;
+    }
     if (Array.isArray(c.coordinates) || Array.isArray(c._coordinates)) {
       const coords = c.coordinates ?? c._coordinates;
       const skipFirst = (c.width !== undefined || c._width !== undefined);
@@ -727,9 +776,9 @@ function drawVias(g: PIXI.Graphics, vias: ViaPoint[], scale: number, enabled: bo
 function drawPolyfills(g: PIXI.Graphics, polys: PolyfillRegion[], scale: number, enabledLayers: Set<string>): void {
   for (const poly of polys) {
     if (poly.layer && !enabledLayers.has(poly.layer)) continue;
-    const { color, alpha } = layerColor(poly.layer);
-    g.beginFill(color, Math.min(0.45, alpha * 0.55));
-    g.lineStyle(0.5, color, Math.min(0.7, alpha));
+    const { color, alpha } = layerColor(poly.layer, 'fill');
+    g.beginFill(color, alpha);
+    g.lineStyle(0.5, color, Math.min(0.5, alpha + 0.1));
     const first = toPx(poly.points[0].x, poly.points[0].y, scale);
     g.moveTo(first.x, first.y);
     for (let i = 1; i < poly.points.length; i++) {
@@ -772,9 +821,9 @@ function drawComponent(container: PIXI.Container, comp: ComponentInstance, scale
   }
 
   if (comp.image && comp.image.outlinePoints.length > 0) {
-    // 用真实 outline 路径
+    // 用真实 outline 路径（只填充，不画边框——避免出现细细的线）
     g.beginFill(bodyColor, 0.55);
-    g.lineStyle(1, bodyColor, 1);
+    g.lineStyle(0);
     for (const path of comp.image.outlinePoints) {
       const first = { x: path[0].x * scale, y: -path[0].y * scale };
       g.moveTo(first.x, first.y);
@@ -786,11 +835,11 @@ function drawComponent(container: PIXI.Container, comp: ComponentInstance, scale
     }
     g.endFill();
   } else {
-    // fallback 方块
+    // fallback 方块（只填充，不画边框）
     const wPx = halfW * 2 * scale;
     const hPx = halfH * 2 * scale;
     g.beginFill(bodyColor, comp.image ? 0.6 : 0.35);
-    g.lineStyle(comp.image ? 1 : 1.5, bodyColor, 1);
+    g.lineStyle(0);
     g.drawRect(-halfW * scale, -halfH * scale, wPx, hPx);
     g.endFill();
   }
@@ -848,9 +897,11 @@ function drawComponent(container: PIXI.Container, comp: ComponentInstance, scale
 
   node.addChild(g);
 
+  // 丝印 refdes 文字：字号随 scale 自适应，最小 6px，最大 16px
+  const refdesFontSize = Math.max(6, Math.min(16, Math.round(80 * scale)));
   const text = new PIXI.Text(comp.refdes || '?', {
     fill: isBack ? 0xb3d4ff : 0xd6ffd6,
-    fontSize: 10,
+    fontSize: refdesFontSize,
     fontFamily: 'monospace',
   });
   text.anchor.set(0.5);
@@ -943,6 +994,106 @@ function createLayerPanel(wrap: HTMLElement, layers: BoardLayer[], onChange: (en
 
   wrap.appendChild(panel);
   return panel;
+}
+
+function createExportPanel(wrap: HTMLElement, onPng: () => void, onSvg: () => void): void {
+  const panel = document.createElement('div');
+  panel.style.cssText = `
+    position:absolute;top:12px;right:260px;z-index:50;
+    display:flex;gap:6px;
+    background:rgba(30,30,30,0.9);backdrop-filter:blur(8px);
+    border:1px solid #444;border-radius:8px;padding:6px 8px;
+    font-family:monospace;font-size:12px;color:#ccc;user-select:none;
+  `;
+  const makeBtn = (label: string, fn: () => void) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.style.cssText = `
+      background:#333;color:#ddd;border:1px solid #555;border-radius:5px;
+      padding:4px 10px;cursor:pointer;font-family:inherit;font-size:inherit;
+    `;
+    b.addEventListener('mouseenter', () => { b.style.background = '#444'; });
+    b.addEventListener('mouseleave', () => { b.style.background = '#333'; });
+    b.addEventListener('click', fn);
+    return b;
+  };
+  panel.appendChild(makeBtn('📥 PNG', onPng));
+  panel.appendChild(makeBtn('📥 SVG', onSvg));
+  wrap.appendChild(panel);
+}
+
+function buildSvgExport(data: BoardData, app: PIXI.Application, enabledLayers: Set<string>, viasOn: boolean): string {
+  const b = data.boundary;
+  const scale = data.unitScale * 2;
+  const minX = b.points.length > 0 ? Math.min(...b.points.map(p => p.x)) : -50000;
+  const maxX = b.points.length > 0 ? Math.max(...b.points.map(p => p.x)) : 50000;
+  const minY = b.points.length > 0 ? Math.min(...b.points.map(p => p.y)) : -50000;
+  const maxY = b.points.length > 0 ? Math.max(...b.points.map(p => p.y)) : 50000;
+  const margin = 1000;
+  const w = (maxX - minX + margin * 2) * scale;
+  const h = (maxY - minY + margin * 2) * scale;
+  const toSvgX = (x: number) => (x - minX + margin) * scale;
+  const toSvgY = (y: number) => (maxY - y + margin) * scale;
+
+  let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">\n`;
+  svg += `<rect width="100%" height="100%" fill="#1e1e1e"/>\n`;
+
+  // boundary
+  if (b.points.length > 2) {
+    const pts = b.points.map(p => `${toSvgX(p.x)},${toSvgY(p.y)}`).join(' ');
+    svg += `<polygon points="${pts}" fill="#2a2a2a" stroke="#888" stroke-width="1.5"/>\n`;
+  }
+
+  // wires by layer
+  for (const layer of data.layers) {
+    if (!enabledLayers.has(layer.name)) continue;
+    const color = layerColor(layer.name);
+    for (const w of layer.wires) {
+      if (w.points.length < 2) continue;
+      const pts = w.points.map(p => `${toSvgX(p.x)},${toSvgY(p.y)}`).join(' ');
+      svg += `<polyline points="${pts}" fill="none" stroke="#${color.toString(16).padStart(6, '0')}" stroke-width="${Math.max(1, (w.width ?? 10) * scale * 0.8)}" stroke-linecap="round"/>\n`;
+    }
+  }
+
+  // vias
+  if (viasOn) {
+    for (const v of data.vias) {
+      svg += `<circle cx="${toSvgX(v.x)}" cy="${toSvgY(v.y)}" r="${Math.max(2, 8 * scale)}" fill="#66aaff" stroke="#66aaff" stroke-width="1"/>\n`;
+      svg += `<circle cx="${toSvgX(v.x)}" cy="${toSvgY(v.y)}" r="${Math.max(1, 4 * scale)}" fill="#1e1e1e"/>\n`;
+    }
+  }
+
+  // components
+  for (const c of data.components) {
+    const color = c.side === 'back' ? '#5b9bd5' : '#81c784';
+    // bbox
+    let minCx = c.x - 50, maxCx = c.x + 50, minCy = c.y - 50, maxCy = c.y + 50;
+    if (c.image) {
+      for (const p of c.image.pins) {
+        minCx = Math.min(minCx, p.x); maxCx = Math.max(maxCx, p.x);
+        minCy = Math.min(minCy, p.y); maxCy = Math.max(maxCy, p.y);
+      }
+      for (const path of c.image.outlinePoints) for (const p of path) {
+        minCx = Math.min(minCx, p.x); maxCx = Math.max(maxCx, p.x);
+        minCy = Math.min(minCy, p.y); maxCy = Math.max(maxCy, p.y);
+      }
+    }
+    const cx = (minCx + maxCx) / 2, cy = (minCy + maxCy) / 2;
+    const hw = (maxCx - minCx) / 2, hh = (maxCy - minCy) / 2;
+    svg += `<rect x="${toSvgX(cx - hw)}" y="${toSvgY(cy + hh)}" width="${hw * 2 * scale}" height="${hh * 2 * scale}" fill="${color}" fill-opacity="0.5" stroke="${color}" stroke-width="1"/>\n`;
+    // refdes
+    const fontSize = Math.max(8, 12 * scale);
+    svg += `<text x="${toSvgX(c.x)}" y="${toSvgY(c.y) + fontSize / 3}" fill="#d6ffd6" font-family="monospace" font-size="${fontSize}" text-anchor="middle">${c.refdes}</text>\n`;
+    // pins
+    if (c.image) {
+      for (const p of c.image.pins) {
+        svg += `<circle cx="${toSvgX(p.x)}" cy="${toSvgY(p.y)}" r="${Math.max(1.5, 5 * scale)}" fill="#ffeb99"/>\n`;
+      }
+    }
+  }
+
+  svg += `</svg>`;
+  return svg;
 }
 
 function showEmptyHint(wrap: HTMLElement, text: string): HTMLDivElement {
@@ -1145,6 +1296,21 @@ export default function DsnPreview(props: { dsnText: string }) {
           enabledLayers = set; viasOn = v; rerenderLayers();
         });
       }
+
+      // 导出按钮
+      createExportPanel(wrap, () => {
+        const png = app.renderer.plugins.extract.image(app.stage, 'image/png', 1);
+        const a = document.createElement('a');
+        a.href = png.src; a.download = 'dsn-preview.png'; a.click();
+      }, () => {
+        // SVG 导出：基于 boundary + components + wires 的简化矢量
+        const svg = buildSvgExport(data, app, enabledLayers, viasOn);
+        const blob = new Blob([svg], { type: 'image/svg+xml' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = 'dsn-preview.svg'; a.click();
+        URL.revokeObjectURL(url);
+      });
 
       // 板框
       const boardLayer = new PIXI.Container();

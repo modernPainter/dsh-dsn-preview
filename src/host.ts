@@ -88,7 +88,7 @@ export function apply(ctx: Context): () => void {
 <title>DSN 预览 — ${name}</title>
 <style>html,body{margin:0;height:100%;overflow:hidden;background:#1e1e1e}#app{position:fixed;inset:0}</style>
 </head><body><div id="app"></div>
-<script src="/dsn-preview/client.js"></script>
+<script src="/dsn-preview/client.js?v=${Date.now()}"></script>
 <script>
 (async () => {
   const app = window.DSH_DSN_PREVIEW;
@@ -204,12 +204,20 @@ export function apply(ctx: Context): () => void {
         try { const p = JSON.parse(block.text); if (p && p.ok) { v = p; break; } } catch { /* noop */ }
       }
       if (!v) return undefined;
+      const stats = [
+        `层 ${v.layerCount ?? '-'}`,
+        `器件 ${v.componentCount ?? '-'}`,
+        `网络 ${v.netCount ?? '-'}`,
+        `布线 ${v.pathCount ?? '-'}`,
+        `过孔 ${v.viaCount ?? '-'}`,
+        `铜皮 ${v.polyCount ?? '-'}`,
+      ].join(' · ');
       return {
         card: 'generic' as const,
         title: `✅ DSN 预览：${v.name ?? ''}`,
         content: [{
           type: 'text' as const,
-          text: `器件 ${v.componentCount ?? '-'} · ${v.hasBoundary ? '有板框' : '无板框'} · ${v.sizeKB ?? '-'}KB  |  独立页：${v.viewUrl}`,
+          text: `${stats}  |  ${v.sizeKB ?? '-'}KB  |  独立页：${v.viewUrl}`,
         }],
       };
     },
@@ -229,18 +237,27 @@ export function apply(ctx: Context): () => void {
         return { ok: false, error: `file too large: ${(stat.size / 1024 / 1024).toFixed(1)}MB > 30MB` };
       }
 
-      // 快速统计（不完整也能降级）
+      // 快速统计（纯正则，无 dsnts 依赖）
       const text = fs.readFileSync(filePath, 'utf8');
-      let componentCount = 0;
-      let hasBoundary = false;
-      let parseError = '';
-      try {
-        componentCount = (text.match(/\(component\s+/g) ?? []).length;
-        hasBoundary = /\(boundary[\s\S]*?\(path\s+pcb/i.test(text)
-                   || /\(boundary[\s\S]*?\(rect\s+pcb/i.test(text);
-      } catch (e: any) {
-        parseError = e.message;
+      const countByToken = (tok: string) => {
+        const re = new RegExp('\\(' + tok + '\\s', 'g');
+        return (text.match(re) ?? []).length;
+      };
+      const componentCount = countByToken('component');
+      const netCount = countByToken('net') + countByToken('class');
+      const wireCount = countByToken('wire');
+      const pathCount = countByToken('path');
+      const viaCount = countByToken('via');
+      const polyCount = countByToken('polygon') + countByToken('plane');
+      const padstackCount = countByToken('padstack');
+      const layerMatches = new Set<string>();
+      for (const m of text.matchAll(/\((?:path|polygon|shape)\s+(?:\w+\s+)?(\w[\w.]*)\s+/g)) {
+        const ln = m[1];
+        if (ln && !/^\d+$/.test(ln)) layerMatches.add(ln);
       }
+      const layerCount = layerMatches.size;
+      const hasBoundary = /\(boundary[\s\S]*?\(path\s+pcb/i.test(text)
+                   || /\(boundary[\s\S]*?\(rect\s+pcb/i.test(text);
 
       const key = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
       registrySet(key, filePath);
@@ -253,8 +270,14 @@ export function apply(ctx: Context): () => void {
         viewUrl: `/dsn-preview/view?key=${key}`,
         sizeKB: Math.round(stat.size / 1024),
         componentCount,
+        netCount,
+        wireCount,
+        pathCount,
+        viaCount,
+        polyCount,
+        padstackCount,
+        layerCount,
         hasBoundary,
-        parseError,
       };
     },
   });
