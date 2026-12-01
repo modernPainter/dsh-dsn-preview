@@ -153,16 +153,28 @@ function extractPadstacksFromTokens(tokens: string[]): Record<string, PadstackDe
     for (const [ss, se] of shapeBlocks) {
       const sb = body.slice(ss + 2, se);
       let type = 'circle', radius: number | undefined, w: number | undefined, h: number | undefined;
-      const t0 = String(sb[0] ?? '').toLowerCase();
+      // KiCad 格式：(shape (circle LAYER RADIUS)) → sb = ['(', 'circle', 'top_copper', '889', ')']
+      // 标准格式：(shape circle RADIUS) → sb = ['circle', 'RADIUS']
+      // 先去掉括号，再过滤 layer 名（非数字非 shape type 的 token）
+      const clean = sb.filter(t => t !== '(' && t !== ')');
+      let t0 = String(clean[0] ?? '').toLowerCase();
+      // 如果 t0 不是 shape type，找第一个是 type 的 token
+      if (!['circle', 'rect', 'rectangle', 'octagon'].includes(t0)) {
+        for (const c of clean) {
+          const cl = String(c).toLowerCase();
+          if (['circle', 'rect', 'rectangle', 'octagon'].includes(cl)) { t0 = cl; break; }
+        }
+      }
+      // 跳过 shape type 和 layer 名，找纯数字参数
+      const nums = clean.filter(t => {
+        const n = parseNumber(t); return Number.isFinite(n) && String(t) !== String(n);
+      }).map(t => parseNumber(t));
       if (t0 === 'rect' || t0 === 'rectangle') {
         type = 'rect';
-        w = parseNumber(sb[1]); h = parseNumber(sb[2]);
+        if (nums.length >= 2) { w = nums[0]; h = nums[1]; }
       } else if (t0 === 'octagon' || t0 === 'circle') {
         type = t0;
-        radius = parseNumber(sb[1]);
-      } else {
-        type = 'circle';
-        radius = parseNumber(sb[0]);
+        if (nums.length >= 1) radius = nums[0];
       }
       shapes.push({ type, radius, w, h });
     }
@@ -178,9 +190,19 @@ function extractViasFromTokens(tokens: string[]): ViaPoint[] {
   for (const [vs, ve] of viaRes) {
     const body = tokens.slice(vs + 2, ve);
     let padstack = '';
-    // via (padstack) 后面可能跟 shape 定义，先读第一个非括号的 token 作为 padstack 名
-    for (const t of body) { if (t !== '(' && t !== ')') { padstack = t.replace(/"/g, ''); break; } }
-    // 在子括号里找 (point x y)
+    // 跳过开头的 padstack 名字（第一个非括号 token）
+    let startIdx = 0;
+    for (let i = 0; i < body.length; i++) {
+      const t = body[i];
+      if (t !== '(' && t !== ')') { padstack = String(t).replace(/"/g, ''); startIdx = i + 1; break; }
+    }
+    // 1) KiCad 格式：坐标直接在 body 里（padstack 后两个数）
+    if (startIdx < body.length - 1 && !Number.isNaN(parseNumber(body[startIdx])) && !Number.isNaN(parseNumber(body[startIdx + 1]))) {
+      const x = parseNumber(body[startIdx]); const y = parseNumber(body[startIdx + 1]);
+      if (Number.isFinite(x) && Number.isFinite(y)) vias.push({ x, y, padstack });
+      continue;
+    }
+    // 2) 标准格式：在子括号里找 (point x y)
     const pointRes = findChildrenByToken(body, 'point', 0, body.length);
     for (const [ps, pe] of pointRes) {
       const pb = body.slice(ps + 2, pe);
@@ -669,26 +691,34 @@ function drawWires(g: PIXI.Graphics, wires: WireSegment[], scale: number, enable
   }
 }
 
-function drawVias(g: PIXI.Graphics, vias: ViaPoint[], scale: number, enabled: boolean): void {
+function drawVias(g: PIXI.Graphics, vias: ViaPoint[], scale: number, enabled: boolean, padstacks?: Record<string, PadstackDef>): void {
   if (!enabled) return;
   for (const v of vias) {
+    // 从 padstack 取焊盘半径，否则用 default 10mil
+    let padR = 10, holeR = 5;
+    if (v.padstack && padstacks?.[v.padstack]) {
+      const ps = padstacks[v.padstack];
+      const circle = ps.shapes.find(s => s.type === 'circle');
+      if (circle?.radius) padR = circle.radius;
+    }
     const p = toPx(v.x, v.y, scale);
+    const padRpx = Math.max(1.5, padR * scale);
+    const holeRpx = Math.max(0.8, holeR * scale);
     g.beginFill(0x66aaff, 0.85);
-    g.drawCircle(p.x, p.y, 4 * scale * 0.1);
+    g.drawCircle(p.x, p.y, padRpx);
     g.endFill();
     g.beginFill(0x1e1e1e, 1);
-    g.drawCircle(p.x, p.y, 2.5 * scale * 0.1);
+    g.drawCircle(p.x, p.y, holeRpx);
     g.endFill();
     g.lineStyle(1, 0x66aaff, 0.9);
-    g.drawCircle(p.x, p.y, 4 * scale * 0.1);
+    g.drawCircle(p.x, p.y, padRpx);
     // 跨层标注（via 半径够大时才画文字）
-    const r = 4 * scale * 0.1;
-    if (r >= 4 && (v.startLayer || v.endLayer)) {
+    if (padRpx >= 5 && (v.startLayer || v.endLayer)) {
       const s = (v.startLayer ?? '?').slice(0, 5);
       const e = (v.endLayer ?? '?').slice(0, 5);
-      const t = new PIXI.Text(`${s}↔${e}`, { fill: 0x99ccff, fontSize: Math.max(8, Math.round(r * 0.9)), fontFamily: 'monospace' });
+      const t = new PIXI.Text(`${s}↔${e}`, { fill: 0x99ccff, fontSize: Math.max(8, Math.round(padRpx * 0.9)), fontFamily: 'monospace' });
       t.anchor.set(0.5);
-      t.position.set(p.x, p.y - r - 6);
+      t.position.set(p.x, p.y - padRpx - 6);
       g.addChild(t);
     }
   }
@@ -1070,7 +1100,7 @@ export default function DsnPreview(props: { dsnText: string }) {
     // 过孔
     const viaLayer = new PIXI.Container();
     const vg = new PIXI.Graphics();
-    drawVias(vg, boardData.vias, boardData.unitScale, viasOn);
+    drawVias(vg, boardData.vias, boardData.unitScale, viasOn, boardData.padstacks);
     viaLayer.addChild(vg);
     viewport.addChild(viaLayer);
 
@@ -1141,7 +1171,7 @@ export default function DsnPreview(props: { dsnText: string }) {
       if (data.vias.length > 0) {
         const viaLayer = new PIXI.Container();
         const vg = new PIXI.Graphics();
-        drawVias(vg, data.vias, data.unitScale, true);
+        drawVias(vg, data.vias, data.unitScale, true, data.padstacks);
         viaLayer.addChild(vg);
         viewport.addChild(viaLayer);
       }
