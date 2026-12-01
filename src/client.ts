@@ -61,14 +61,16 @@ interface ComponentInstance {
   image: FootprintShape | null;
 }
 interface WireSegment { x1: number; y1: number; x2: number; y2: number; layer?: string; width?: number; }
-interface ViaPoint { x: number; y: number; padstack?: string; }
+interface ViaPoint { x: number; y: number; padstack?: string; startLayer?: string; endLayer?: string; }
 interface PadstackDef { id: string; shapes: { type: string; radius?: number; w?: number; h?: number }[]; }
+interface PolyfillRegion { points: { x: number; y: number }[]; layer: string; }
 interface BoardLayer { name: string; type: string; color: number; alpha: number; }
 interface BoardData {
   boundary: { x: number; y: number }[];
   components: ComponentInstance[];
   wires: WireSegment[];
   vias: ViaPoint[];
+  polys: PolyfillRegion[];
   padstacks: Record<string, PadstackDef>;
   layers: BoardLayer[];
   dsnUnit: string;
@@ -131,6 +133,38 @@ function parseOutlineString(s: string): { x: number; y: number }[] {
   return pts;
 }
 
+// ---- Padstack 兜底：用 tokenizer 补 dsnts 没暴露的 shape 参数 ----
+function extractPadstacksFromTokens(tokens: string[]): Record<string, PadstackDef> {
+  const result: Record<string, PadstackDef> = {};
+  const padRes = findChildrenByToken(tokens, 'padstack');
+  for (const [ps, pe] of padRes) {
+    const body = tokens.slice(ps + 2, pe);
+    let id = '';
+    for (const t of body) { if (t !== '(' && t !== ')') { id = t.replace(/"/g, ''); break; } }
+    if (!id) continue;
+    const shapes: PadstackDef['shapes'] = [];
+    const shapeBlocks = findChildrenByToken(body, 'shape', 0, body.length);
+    for (const [ss, se] of shapeBlocks) {
+      const sb = body.slice(ss + 2, se);
+      let type = 'circle', radius: number | undefined, w: number | undefined, h: number | undefined;
+      const t0 = String(sb[0] ?? '').toLowerCase();
+      if (t0 === 'rect' || t0 === 'rectangle') {
+        type = 'rect';
+        w = parseNumber(sb[1]); h = parseNumber(sb[2]);
+      } else if (t0 === 'octagon' || t0 === 'circle') {
+        type = t0;
+        radius = parseNumber(sb[1]);
+      } else {
+        type = 'circle';
+        radius = parseNumber(sb[0]);
+      }
+      shapes.push({ type, radius, w, h });
+    }
+    result[id] = { id, shapes };
+  }
+  return result;
+}
+
 // ---- 从 S-expr tokenizer 拿 via 坐标（兜底 + 主用，dsnts 不暴露坐标）----
 function extractViasFromTokens(tokens: string[]): ViaPoint[] {
   const vias: ViaPoint[] = [];
@@ -191,6 +225,45 @@ function extractWiringWiresFromTokens(tokens: string[]): WireSegment[] {
   return segs;
 }
 
+function extractPolysFromTokens(tokens: string[]): PolyfillRegion[] {
+  const polys: PolyfillRegion[] = [];
+  const polyRes = findChildrenByToken(tokens, 'poly');
+  for (const [ps, pe] of polyRes) {
+    const body = tokens.slice(ps + 2, pe);
+    let layer = '';
+    for (const t of body) { if (t !== '(' && t !== ')') { layer = t.replace(/"/g, ''); break; } }
+    const pointRes = findChildrenByToken(body, 'point', 0, body.length);
+    const pts: { x: number; y: number }[] = [];
+    for (const [pts, pte] of pointRes) {
+      const pb = body.slice(pts + 2, pte);
+      if (pb.length >= 2) {
+        const x = parseNumber(pb[0]); const y = parseNumber(pb[1]);
+        if (Number.isFinite(x) && Number.isFinite(y)) pts.push({ x, y });
+      }
+    }
+    if (pts.length >= 3) polys.push({ points: pts, layer });
+  }
+  return polys;
+}
+
+function extractViaLayers(tokens: string[], vias: ViaPoint[]): void {
+  const viaRes = findChildrenByToken(tokens, 'via');
+  for (let i = 0; i < viaRes.length && i < vias.length; i++) {
+    const [vs, ve] = viaRes[i];
+    const body = tokens.slice(vs + 2, ve);
+    const sl = findChildrenByToken(body, 'start_layer');
+    const el = findChildrenByToken(body, 'end_layer');
+    if (sl.length > 0) {
+      const sb = body.slice(sl[0][0] + 2, sl[0][1]);
+      if (sb.length > 0) vias[i].startLayer = String(sb[0]).replace(/"/g, '');
+    }
+    if (el.length > 0) {
+      const eb = body.slice(el[0][0] + 2, el[0][1]);
+      if (eb.length > 0) vias[i].endLayer = String(eb[0]).replace(/"/g, '');
+    }
+  }
+}
+
 // ---- 主解析 ----
 async function parseBoard(dsnText: string): Promise<BoardData> {
   const warnings: string[] = [];
@@ -207,6 +280,7 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
   const components: ComponentInstance[] = [];
   const wires: WireSegment[] = [];
   const vias: ViaPoint[] = [];
+  const polys: PolyfillRegion[] = [];
   const padstacks: Record<string, PadstackDef> = {};
   const layerSet = new Set<string>();
   let unit: string | undefined;
@@ -215,11 +289,15 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
   const tokens = tokenizeSexpr(dsnText);
   const unitToks = extractWrappingToken(tokens, 'unit');
   if (unitToks.length > 0) unit = String(unitToks[0]).replace(/"/g, '');
-  viaLoop: {
-    const tokenVias = extractViasFromTokens(tokens);
-    for (const v of tokenVias) vias.push(v);
-  }
+  const tokenVias = extractViasFromTokens(tokens);
+  for (const v of tokenVias) vias.push(v);
+  extractViaLayers(tokens, vias);
   const tokenWires = extractWiringWiresFromTokens(tokens);
+  const tokenPolys = extractPolysFromTokens(tokens);
+  for (const p of tokenPolys) polys.push(p);
+  // tokenizer padstack 兜底（dsnts 不暴露 shape 参数）
+  const tokenPadstacks = extractPadstacksFromTokens(tokens);
+  for (const [id, ps] of Object.entries(tokenPadstacks)) padstacks[id] = ps;
 
   if (dsntsOk && root) {
     unit = unit ?? root.unit;
@@ -352,6 +430,27 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
       wires.push(...tokenWires);
       for (const w of tokenWires) if (w.layer) layerSet.add(w.layer);
     }
+
+    // dsnts polyfill 兜底
+    const polyCandidates = [
+      ...((wiring as any)?._polys ?? []),
+      ...((wiring as any)?.polys ?? []),
+      ...((wiring as any)?._otherChildren ?? []).filter((c: any) => c && c.token === 'poly'),
+    ];
+    for (const pp of polyCandidates) {
+      const layer = pp.layer ?? pp._layer ?? pp.netId ?? '';
+      const points = extractPathsFromChildrenDsnts(
+        typeof pp?.getChildren === 'function' ? pp.getChildren() : (pp?.otherChildren ?? pp?._otherChildren ?? [])
+      );
+      if (points.length > 0 && points[0].length >= 3) {
+        polys.push({ points: points[0], layer });
+        if (layer) layerSet.add(layer);
+      }
+    }
+    // dsnts 没吐 poly，用 tokenizer 的
+    if (polys.length === 0) {
+      for (const p of tokenPolys) { polys.push(p); if (p.layer) layerSet.add(p.layer); }
+    }
   } else {
     // 纯兜底
     const bdRes = findChildrenByToken(tokens, 'boundary');
@@ -394,6 +493,7 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
 
     wires.push(...tokenWires);
     for (const w of tokenWires) if (w.layer) layerSet.add(w.layer);
+    for (const p of tokenPolys) { polys.push(p); if (p.layer) layerSet.add(p.layer); }
   }
 
   // 构建 layers 列表
@@ -409,7 +509,7 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
     warnings.push('文件中未识别到任何有效图形数据');
   }
 
-  return { boundary, components, wires, vias, padstacks, layers, dsnUnit: unit ?? 'mil', unitScale: scale, warnings };
+  return { boundary, components, wires, vias, polys, padstacks, layers, dsnUnit: unit ?? 'mil', unitScale: scale, warnings };
 }
 
 function extractBoundaryPointsFromDsnts(bd: any): { x: number; y: number }[] {
@@ -516,7 +616,6 @@ function drawVias(g: PIXI.Graphics, vias: ViaPoint[], scale: number, enabled: bo
   if (!enabled) return;
   for (const v of vias) {
     const p = toPx(v.x, v.y, scale);
-    // via 外环（金属）+ 内环（孔）
     g.beginFill(0x66aaff, 0.85);
     g.drawCircle(p.x, p.y, 4 * scale * 0.1);
     g.endFill();
@@ -525,6 +624,33 @@ function drawVias(g: PIXI.Graphics, vias: ViaPoint[], scale: number, enabled: bo
     g.endFill();
     g.lineStyle(1, 0x66aaff, 0.9);
     g.drawCircle(p.x, p.y, 4 * scale * 0.1);
+    // 跨层标注（via 半径够大时才画文字）
+    const r = 4 * scale * 0.1;
+    if (r >= 4 && (v.startLayer || v.endLayer)) {
+      const s = (v.startLayer ?? '?').slice(0, 5);
+      const e = (v.endLayer ?? '?').slice(0, 5);
+      const t = new PIXI.Text(`${s}↔${e}`, { fill: 0x99ccff, fontSize: Math.max(8, Math.round(r * 0.9)), fontFamily: 'monospace' });
+      t.anchor.set(0.5);
+      t.position.set(p.x, p.y - r - 6);
+      g.addChild(t);
+    }
+  }
+}
+
+function drawPolyfills(g: PIXI.Graphics, polys: PolyfillRegion[], scale: number, enabledLayers: Set<string>): void {
+  for (const poly of polys) {
+    if (poly.layer && !enabledLayers.has(poly.layer)) continue;
+    const { color, alpha } = layerColor(poly.layer);
+    g.beginFill(color, Math.min(0.45, alpha * 0.55));
+    g.lineStyle(0.5, color, Math.min(0.7, alpha));
+    const first = toPx(poly.points[0].x, poly.points[0].y, scale);
+    g.moveTo(first.x, first.y);
+    for (let i = 1; i < poly.points.length; i++) {
+      const pt = toPx(poly.points[i].x, poly.points[i].y, scale);
+      g.lineTo(pt.x, pt.y);
+    }
+    g.closePath();
+    g.endFill();
   }
 }
 
@@ -558,25 +684,74 @@ function drawComponent(container: PIXI.Container, comp: ComponentInstance, scale
     halfW = Math.max(halfW, defaultBox / 2); halfH = Math.max(halfH, defaultBox / 2);
   }
 
-  const wPx = halfW * 2 * scale;
-  const hPx = halfH * 2 * scale;
-  g.beginFill(bodyColor, comp.image ? 0.6 : 0.35);
-  g.lineStyle(comp.image ? 1 : 1.5, bodyColor, 1);
-  g.drawRect(-halfW * scale, -halfH * scale, wPx, hPx);
-  g.endFill();
+  if (comp.image && comp.image.outlinePoints.length > 0) {
+    // 用真实 outline 路径
+    g.beginFill(bodyColor, 0.55);
+    g.lineStyle(1, bodyColor, 1);
+    for (const path of comp.image.outlinePoints) {
+      const first = { x: path[0].x * scale, y: -path[0].y * scale };
+      g.moveTo(first.x, first.y);
+      for (let i = 1; i < path.length; i++) {
+        const pt = { x: path[i].x * scale, y: -path[i].y * scale };
+        g.lineTo(pt.x, pt.y);
+      }
+      g.closePath();
+    }
+    g.endFill();
+  } else {
+    // fallback 方块
+    const wPx = halfW * 2 * scale;
+    const hPx = halfH * 2 * scale;
+    g.beginFill(bodyColor, comp.image ? 0.6 : 0.35);
+    g.lineStyle(comp.image ? 1 : 1.5, bodyColor, 1);
+    g.drawRect(-halfW * scale, -halfH * scale, wPx, hPx);
+    g.endFill();
+  }
 
   if (comp.image) {
     for (const pin of comp.image.pins) {
       const px = pin.x * scale;
       const py = -pin.y * scale;
       const ps = pin.padstackId ? padstacks[pin.padstackId] : null;
-      let rMil = 10; // 默认 10 mil 半径
-      if (ps?.shapes?.[0]?.radius) rMil = ps.shapes[0].radius;
-      g.beginFill(0xffeb99, 1);
-      g.drawCircle(px, py, rMil * scale);
-      g.endFill();
-      g.lineStyle(0.5, 0x333333, 0.6);
-      g.drawCircle(px, py, rMil * scale);
+      const shapes = ps?.shapes ?? [];
+      const bodyG = (g as any);
+      // 先画焊盘金属（半透明黄），再画焊盘轮廓
+      for (const shape of shapes) {
+        g.beginFill(0xffeb99, 1);
+        if (shape.type === 'rect' && shape.w && shape.h) {
+          const w = shape.w * scale, h = shape.h * scale;
+          g.drawRect(px - w / 2, py - h / 2, w, h);
+        } else if (shape.type === 'octagon' && shape.radius) {
+          const r = shape.radius * scale;
+          const pts: { x: number; y: number }[] = [];
+          for (let i = 0; i < 8; i++) {
+            const a = (i / 8) * Math.PI * 2 - Math.PI / 8;
+            pts.push({ x: px + r * Math.cos(a), y: py + r * Math.sin(a) });
+          }
+          g.drawPolygon(pts.flatMap(p => [p.x, p.y]));
+        } else if (shape.radius) {
+          g.drawCircle(px, py, shape.radius * scale);
+        } else {
+          g.drawCircle(px, py, 10 * scale);
+        }
+        g.endFill();
+      }
+      // 无 padstack 定义 fallback
+      if (shapes.length === 0) {
+        g.beginFill(0xffeb99, 1);
+        g.drawCircle(px, py, 10 * scale);
+        g.endFill();
+      }
+      // 描边
+      const strokeShape = shapes.find(s => s.type === 'rect' && s.w && s.h) ?? shapes.find(s => s.radius);
+      if (strokeShape?.type === 'rect' && strokeShape.w && strokeShape.h) {
+        const w = strokeShape.w * scale, h = strokeShape.h * scale;
+        g.lineStyle(0.5, 0x333333, 0.6);
+        g.drawRect(px - w / 2, py - h / 2, w, h);
+      } else if (strokeShape?.radius) {
+        g.lineStyle(0.5, 0x333333, 0.6);
+        g.drawCircle(px, py, strokeShape.radius * scale);
+      }
     }
   } else {
     g.beginFill(0xffffff, 0.6);
@@ -699,6 +874,53 @@ function showEmptyHint(wrap: HTMLElement, text: string): HTMLDivElement {
   return box;
 }
 
+function createStatusBar(wrap: HTMLElement): { el: HTMLDivElement; update: (zoom: number, wx: number, wy: number, unit: string) => void } {
+  const el = document.createElement('div');
+  el.style.cssText = `
+    position:absolute;left:10px;bottom:10px;z-index:30;
+    background:rgba(30,30,30,0.88);backdrop-filter:blur(6px);
+    border:1px solid #444;border-radius:6px;padding:4px 10px;
+    font-family:monospace;font-size:11px;color:#aaa;user-select:none;
+    box-shadow:0 2px 8px rgba(0,0,0,0.5);
+  `;
+  el.textContent = '—';
+  wrap.appendChild(el);
+  const update = (zoom: number, wx: number, wy: number, unit: string) => {
+    const u = unit.toLowerCase().replace(/s$/, '');
+    let x = wx, y = wy;
+    if (u === 'mil') { x = wx; y = wy; }
+    else if (u === 'mm') { x = wx * 25.4 / 1000; y = wy * 25.4 / 1000; }
+    else if (u === 'in') { x = wx / 1000; y = wy / 1000; }
+    el.textContent = `缩放 ${zoom.toFixed(2)}×  |  X ${x.toFixed(2)} ${u}  |  Y ${y.toFixed(2)} ${u}`;
+  };
+  return { el, update };
+}
+
+function createHoverTooltip(wrap: HTMLElement): { el: HTMLDivElement; show: (x: number, y: number, html: string) => void; hide: () => void } {
+  const el = document.createElement('div');
+  el.style.cssText = `
+    position:absolute;z-index:40;pointer-events:none;display:none;
+    background:rgba(30,30,30,0.95);backdrop-filter:blur(6px);
+    border:1px solid #555;border-radius:6px;padding:6px 10px;
+    font-family:monospace;font-size:11px;color:#eee;line-height:1.6;
+    box-shadow:0 4px 12px rgba(0,0,0,0.6);max-width:280px;white-space:pre-wrap;
+  `;
+  wrap.appendChild(el);
+  const show = (x: number, y: number, html: string) => {
+    el.innerHTML = html;
+    el.style.display = 'block';
+    const ew = el.offsetWidth, eh = el.offsetHeight;
+    const vw = wrap.clientWidth, vh = wrap.clientHeight;
+    let left = x + 12, top = y + 12;
+    if (left + ew > vw - 4) left = x - ew - 8;
+    if (top + eh > vh - 4) top = y - eh - 8;
+    el.style.left = Math.max(4, left) + 'px';
+    el.style.top = Math.max(4, top) + 'px';
+  };
+  const hide = () => { el.style.display = 'none'; };
+  return { el, show, hide };
+}
+
 // ---- 组件入口 ----
 export default function DsnPreview(props: { dsnText: string }) {
   const wrap = document.createElement('div');
@@ -710,6 +932,12 @@ export default function DsnPreview(props: { dsnText: string }) {
   let warnBanner: HTMLDivElement | null = null;
   let emptyHint: HTMLDivElement | null = null;
   let layerPanel: HTMLDivElement | null = null;
+  let statusBar: HTMLDivElement | null = null;
+  let tooltip: HTMLDivElement | null = null;
+  let tooltipAPI: ReturnType<typeof createHoverTooltip> | null = null;
+  let statusAPI: ReturnType<typeof createStatusBar> | null = null;
+  let hoverHighlight: PIXI.Graphics | null = null;
+  let hoverCompRef: string | null = null;
 
   // 渲染状态
   let boardData: BoardData | null = null;
@@ -720,9 +948,12 @@ export default function DsnPreview(props: { dsnText: string }) {
     warnBanner?.remove(); warnBanner = null;
     emptyHint?.remove(); emptyHint = null;
     layerPanel?.remove(); layerPanel = null;
+    tooltip?.remove(); tooltip = null; tooltipAPI = null;
+    hoverHighlight = null; hoverCompRef = null;
   }
   function destroy() {
     clearOverlays();
+    statusBar?.remove(); statusBar = null; statusAPI = null;
     if (resizeObs) { resizeObs.disconnect(); resizeObs = null; }
     if (app) { app.destroy(true); app = null; }
     viewport = null;
@@ -771,6 +1002,13 @@ export default function DsnPreview(props: { dsnText: string }) {
     boardLayer.addChild(bd);
     viewport.addChild(boardLayer);
 
+    // 铜皮 polyfill
+    const polyContainer = new PIXI.Container();
+    const pg = new PIXI.Graphics();
+    drawPolyfills(pg, boardData.polys, boardData.unitScale, enabledLayers);
+    polyContainer.addChild(pg);
+    viewport.addChild(polyContainer);
+
     // 过孔
     const viaLayer = new PIXI.Container();
     const vg = new PIXI.Graphics();
@@ -808,13 +1046,13 @@ export default function DsnPreview(props: { dsnText: string }) {
         warnBanner = showWarnBanner(wrap, data.warnings);
       }
 
-      if (data.boundary.length === 0 && data.components.length === 0 && data.wires.length === 0 && data.vias.length === 0) {
+      if (data.boundary.length === 0 && data.components.length === 0 && data.wires.length === 0 && data.vias.length === 0 && data.polys.length === 0) {
         emptyHint = showEmptyHint(wrap, '未找到可渲染的图形数据');
         return;
       }
 
       // Layer 切换面板
-      if (data.layers.length > 0 || data.vias.length > 0) {
+      if (data.layers.length > 0 || data.vias.length > 0 || data.polys.length > 0) {
         layerPanel = createLayerPanel(wrap, data.layers, (set, v) => {
           enabledLayers = set; viasOn = v; rerenderLayers();
         });
@@ -831,6 +1069,15 @@ export default function DsnPreview(props: { dsnText: string }) {
       drawBoard(bd, data);
       boardLayer.addChild(bd);
       viewport.addChild(boardLayer);
+
+      // 铜皮 polyfill
+      if (data.polys.length > 0) {
+        const polyContainer = new PIXI.Container();
+        const pg = new PIXI.Graphics();
+        drawPolyfills(pg, data.polys, data.unitScale, enabledLayers);
+        polyContainer.addChild(pg);
+        viewport.addChild(polyContainer);
+      }
 
       // 过孔
       if (data.vias.length > 0) {
@@ -871,6 +1118,7 @@ export default function DsnPreview(props: { dsnText: string }) {
       accumulate(data.components.map(c => ({ x: c.x, y: c.y })));
       accumulate(data.wires.map(w => ({ x: w.x1, y: w.y1 })));
       accumulate(data.vias.map(v => ({ x: v.x, y: v.y })));
+      for (const poly of data.polys) for (const p of poly.points) accumulate([p]);
 
       if (isFinite(minX) && (maxX - minX) > 1 && (maxY - minY) > 1) {
         viewport.fit(true, maxX - minX, maxY - minY);
@@ -878,6 +1126,83 @@ export default function DsnPreview(props: { dsnText: string }) {
       } else {
         viewport.fitWorld(true);
       }
+
+      // === 状态栏 ===
+      statusAPI = createStatusBar(wrap);
+      statusBar = statusAPI.el;
+      tooltipAPI = createHoverTooltip(wrap);
+      tooltip = tooltipAPI.el;
+
+      // 初始状态栏
+      const initZoom = viewport.scale.x;
+      statusAPI.update(initZoom, 0, 0, data.dsnUnit);
+
+      // 缩放变化更新状态栏
+      viewport.on('zoomed', () => {
+        if (!statusAPI || !boardData) return;
+        const sx = wrap.clientWidth / 2, sy = wrap.clientHeight / 2;
+        const wp = viewport.toWorld({ x: sx, y: sy });
+        const milX = wp.x / data.unitScale;
+        const milY = -wp.y / data.unitScale;
+        statusAPI.update(viewport.scale.x, milX, milY, data.dsnUnit);
+      });
+      viewport.on('moved', () => {
+        if (!statusAPI || !boardData) return;
+        const sx = wrap.clientWidth / 2, sy = wrap.clientHeight / 2;
+        const wp = viewport.toWorld({ x: sx, y: sy });
+        const milX = wp.x / data.unitScale;
+        const milY = -wp.y / data.unitScale;
+        statusAPI.update(viewport.scale.x, milX, milY, data.dsnUnit);
+      });
+
+      // 鼠标移动更新坐标 + hover 检测
+      const canvas = app.view as HTMLCanvasElement;
+      canvas.style.cursor = 'crosshair';
+      const onCanvasMove = (e: MouseEvent) => {
+        if (!viewport || !boardData || !statusAPI) return;
+        const rect = canvas.getBoundingClientRect();
+        const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+        const wp = viewport.toWorld({ x: sx, y: sy });
+        const milX = wp.x / boardData.unitScale;
+        const milY = -wp.y / boardData.unitScale;
+        statusAPI.update(viewport.scale.x, milX, milY, boardData.dsnUnit);
+
+        // hover 器件检测
+        if (compLayer && viewport && tooltipAPI && !hoverHighlight) {
+          const stageChildren = viewport.children;
+          // 简化：直接遍历 components 做 AABB 检测
+          let hit: ComponentInstance | null = null;
+          const hitX = milX, hitY = milY;
+          const HIT_PAD = 50; // 50 mil 扩展命中半径
+          for (const c of boardData.components) {
+            const dx = Math.abs(c.x - hitX);
+            const dy = Math.abs(c.y - hitY);
+            if (dx < HIT_PAD && dy < HIT_PAD) { hit = c; break; }
+          }
+          if (hit) {
+            hoverCompRef = hit.refdes;
+            const pinCount = hit.image?.pins.length ?? 0;
+            const netNames = new Set<string>();
+            if (hit.image) for (const p of hit.image.pins) {
+              // 简单收集 padstack id 作为占位
+              if (p.padstackId) netNames.add(p.padstackId);
+            }
+            const hitBack = hit.side === 'back' ? '底层' : '顶层';
+            const html = `<b style="color:#9ec">${hit.refdes}</b>  ·  ${hitBack}\n位置: ${hit.x.toFixed(2)}, ${hit.y.toFixed(2)} mil\n旋转: ${hit.rotation}°\n焊盘数: ${pinCount}`
+              + (hit.image?.imageId ? `\n封装: ${hit.image.imageId}` : '');
+            tooltipAPI.show(sx, sy, html);
+          } else {
+            tooltipAPI.hide();
+          }
+        }
+      };
+      const onCanvasLeave = () => { tooltipAPI?.hide(); };
+      canvas.addEventListener('mousemove', onCanvasMove);
+      canvas.addEventListener('mouseleave', onCanvasLeave);
+
+      // 清空事件在 rerender 时重新绑：存到 viewport 上以便后续 remove
+      (viewport as any).__dsnMoveHandler = onCanvasMove;
+      (viewport as any).__dsnLeaveHandler = onCanvasLeave;
     } catch (err) {
       console.error('[dsn-preview] render error', err);
       emptyHint = showEmptyHint(wrap, `渲染异常：${(err as Error).message || String(err)}`);
