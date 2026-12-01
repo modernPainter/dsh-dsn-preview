@@ -68,6 +68,8 @@ interface BoardLayer { name: string; type: string; color: number; alpha: number;
 interface BoardData {
   boundary: { x: number; y: number }[];
   components: ComponentInstance[];
+  // 预计算好的组件命中盒（DSN mil 坐标系）
+  compBBoxes: { wx1: number; wx2: number; wy1: number; wy2: number }[];
   wires: WireSegment[];
   vias: ViaPoint[];
   polys: PolyfillRegion[];
@@ -615,7 +617,32 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
     for(const c of components){if(c.x<cx1)cx1=c.x;if(c.y<cy1)cy1=c.y;if(c.x>cx2)cx2=c.x;if(c.y>cy2)cy2=c.y;}
     console.log('[dsn] components bbox:',cx1.toFixed(0),cy1.toFixed(0),'->',cx2.toFixed(0),cy2.toFixed(0),'center:',((cx1+cx2)/2).toFixed(0),((cy1+cy2)/2).toFixed(0));
   }
-  return { boundary, components, wires, vias, polys, padstacks, layers, dsnUnit: unit ?? 'mil', unitScale: scale, warnings };
+  // 预计算组件命中盒（避免每帧 flatten outlinePoints+pins）
+  const compBBoxes: { wx1: number; wx2: number; wy1: number; wy2: number }[] = [];
+  for (const c of components) {
+    let wx1 = c.x - 40, wx2 = c.x + 40, wy1 = c.y - 40, wy2 = c.y + 40;
+    if (c.image && c.image.outlinePoints.length > 0) {
+      let mnX = Infinity, mxX = -Infinity, mnY = Infinity, mxY = -Infinity;
+      let hasPt = false;
+      for (const path of c.image.outlinePoints) {
+        for (const p of path) {
+          const ax = c.x + p.x, ay = c.y + p.y;
+          if (ax < mnX) mnX = ax; if (ax > mxX) mxX = ax;
+          if (ay < mnY) mnY = ay; if (ay > mxY) mxY = ay;
+          hasPt = true;
+        }
+      }
+      for (const p of c.image.pins) {
+        const ax = c.x + p.x, ay = c.y + p.y;
+        if (ax < mnX) mnX = ax; if (ax > mxX) mxX = ax;
+        if (ay < mnY) mnY = ay; if (ay > mxY) mxY = ay;
+        hasPt = true;
+      }
+      if (hasPt) { wx1 = mnX - 10; wx2 = mxX + 10; wy1 = mnY - 10; wy2 = mxY + 10; }
+    }
+    compBBoxes.push({ wx1, wx2, wy1, wy2 });
+  }
+  return { boundary, components, compBBoxes, wires, vias, polys, padstacks, layers, dsnUnit: unit ?? 'mil', unitScale: scale, warnings };
 }
 
 function extractBoundaryPointsFromDsnts(bd: any): { x: number; y: number }[] {
@@ -1230,44 +1257,82 @@ export default function DsnPreview(props: { dsnText: string }) {
     viewport.eventMode = 'none';
   }
 
+  // 渲染缓存：基础层只在 layer toggle 时重建，hover 状态不触发全量重渲
+  let cachedBaseLayer: PIXI.Container | null = null;
+  let cachedWireHighlight: PIXI.Graphics | null = null;
+  let lastHoverWiresRef = '';  // 上次高亮集合的序列化签名，变了才重建
+
+  function buildBaseLayer(): PIXI.Container {
+    const container = new PIXI.Container();
+
+    // 板框
+    const bd = new PIXI.Graphics();
+    drawBoard(bd, boardData);
+    container.addChild(bd);
+
+    // 铜皮 polyfill
+    const pg = new PIXI.Graphics();
+    drawPolyfills(pg, boardData.polys, boardData.unitScale, enabledLayers);
+    container.addChild(pg);
+
+    // 过孔
+    const vg = new PIXI.Graphics();
+    drawVias(vg, boardData.vias, boardData.unitScale, viasOn, boardData.padstacks);
+    container.addChild(vg);
+
+    // 布线（基础层，无 hover 高亮）
+    const wg = new PIXI.Graphics();
+    drawWires(wg, boardData.wires, boardData.unitScale, enabledLayers);
+    container.addChild(wg);
+
+    // 器件
+    for (const comp of boardData.components) {
+      const cnode = new PIXI.Container();
+      drawComponent(cnode, comp, boardData.unitScale, boardData.padstacks);
+      container.addChild(cnode);
+    }
+    return container;
+  }
+
+  function buildWireHighlight(): PIXI.Graphics {
+    const g = new PIXI.Graphics();
+    if (hoverHighlightWires.size === 0) return g;
+    // 只画高亮的那些 segment（金色双层粗线）
+    for (const idx of hoverHighlightWires) {
+      const w = boardData.wires[idx];
+      if (!w) continue;
+      const a = toPx(w.x1, w.y1, boardData.unitScale);
+      const b = toPx(w.x2, w.y2, boardData.unitScale);
+      const wPx = Math.max(0.5, (w.width ?? 10) * boardData.unitScale);
+      g.lineStyle(wPx * 2.5, 0xffcc33, 1);
+      g.moveTo(a.x, a.y); g.lineTo(b.x, b.y);
+      g.lineStyle(wPx * 4, 0xffcc33, 0.25);
+      g.moveTo(a.x, a.y); g.lineTo(b.x, b.y);
+    }
+    return g;
+  }
+
   function rerenderLayers() {
     if (!app || !viewport || !boardData) return;
     viewport.removeChildren();
 
-    // 板框
-    const boardLayer = new PIXI.Container();
-    const bd = new PIXI.Graphics();
-    drawBoard(bd, boardData);
-    boardLayer.addChild(bd);
-    viewport.addChild(boardLayer);
+    // 重建基础层（layer/vias toggle 时都走这里）
+    if (cachedBaseLayer) { cachedBaseLayer.destroy({ children: true }); cachedBaseLayer = null; }
+    cachedBaseLayer = buildBaseLayer();
+    viewport.addChild(cachedBaseLayer);
 
-    // 铜皮 polyfill
-    const polyContainer = new PIXI.Container();
-    const pg = new PIXI.Graphics();
-    drawPolyfills(pg, boardData.polys, boardData.unitScale, enabledLayers);
-    polyContainer.addChild(pg);
-    viewport.addChild(polyContainer);
+    // 清空 hover 相关缓存
+    if (cachedWireHighlight) { cachedWireHighlight.destroy(); cachedWireHighlight = null; }
+    lastHoverWiresRef = '';
+  }
 
-    // 过孔
-    const viaLayer = new PIXI.Container();
-    const vg = new PIXI.Graphics();
-    drawVias(vg, boardData.vias, boardData.unitScale, viasOn, boardData.padstacks);
-    viaLayer.addChild(vg);
-    viewport.addChild(viaLayer);
-
-    // 布线
-    const wiresContainer = new PIXI.Container();
-    const wg = new PIXI.Graphics();
-    drawWires(wg, boardData.wires, boardData.unitScale, enabledLayers, hoverHighlightWires);
-    wiresContainer.addChild(wg);
-    viewport.addChild(wiresContainer);
-
-    // 器件
-    const compLayer = new PIXI.Container();
-    for (const comp of boardData.components) {
-      drawComponent(compLayer, comp, boardData.unitScale, boardData.padstacks);
-    }
-    viewport.addChild(compLayer);
+  // hover overlay 只改这一层，不动 base
+  function ensureHoverOverlay() {
+    if (!viewport) return;
+    if (cachedWireHighlight) { viewport.removeChild(cachedWireHighlight); cachedWireHighlight.destroy(); cachedWireHighlight = null; }
+    const newHL = buildWireHighlight();
+    cachedWireHighlight = newHL;
+    viewport.addChild(newHL);
   }
 
   async function render() {
@@ -1398,13 +1463,12 @@ export default function DsnPreview(props: { dsnText: string }) {
       const canvas = app.view as HTMLCanvasElement;
       canvas.style.cursor = 'crosshair';
 
-      // 清空 hover 状态 + 重渲
+      // 清空 hover 状态 + 清除 overlay（不动 base layer）
       function clearHover() {
-        if (hoverCompRef) {
-          hoverCompRef = null;
-          hoverHighlightWires.clear();
-          rerenderLayers();
-        }
+        let changed = false;
+        if (hoverCompRef) { hoverCompRef = null; hoverHighlightWires.clear(); changed = true; }
+        if (hoverViaIdx >= 0) { hoverViaIdx = -1; changed = true; }
+        if (changed) ensureHoverOverlay();
         tooltipAPI?.hide();
         if (hoverOutlineRef && viewport) {
           viewport.removeChild(hoverOutlineRef);
@@ -1413,9 +1477,11 @@ export default function DsnPreview(props: { dsnText: string }) {
         }
       }
 
-      // 用 ticker 驱动 hover 检测，自己在 DOM 层跟踪鼠标位置（避开 PIXI event routing 所有兼容问题）
+      // 用 ticker 驱动 hover 检测：预计算 bbox + 鼠标静止跳过 + 拖拽时跳过
       let domMouseX = -1, domMouseY = -1;
       let dragging = false, dragStartX = 0, dragStartY = 0, vpStartX = 0, vpStartY = 0;
+      let hoverViaIdx = -1;
+      let lastMilX = NaN, lastMilY = NaN, lastScale = NaN;  // 避免 statusAPI 重复更新
 
       // 滚轮缩放：以鼠标位置为中心
       canvas.addEventListener('wheel', (e) => {
@@ -1459,102 +1525,130 @@ export default function DsnPreview(props: { dsnText: string }) {
 
       app.ticker.add(() => {
         if (!viewport || !boardData || !statusAPI) return;
-        if (domMouseX < 0) return;
-        const sx = domMouseX, sy = domMouseY;
-        const wp = viewport.toWorld({ x: sx, y: sy });
+        if (domMouseX < 0 || dragging) return;  // 鼠标未到位或正在拖拽 → 跳过
+
+        const wp = viewport.toWorld({ x: domMouseX, y: domMouseY });
         const milX = wp.x / boardData.unitScale;
         const milY = -wp.y / boardData.unitScale;
-        statusAPI.update(viewport.scale.x, milX, milY, boardData.dsnUnit);
+        const curScale = viewport.scale.x;
 
-        // hover 器件检测：用世界坐标 AABB，和 drawComponent body 位置一致
-        let hit: ComponentInstance | null = null;
-        for (const c of boardData.components) {
-          // body 的世界坐标 bbox：从 outlinePoints + pins 联合（与 drawComponent 一致）
-          let wx1 = c.x - 40, wx2 = c.x + 40, wy1 = c.y - 40, wy2 = c.y + 40;  // fallback 80mil 方块
-          if (c.image) {
-            let mnX = Infinity, mxX = -Infinity, mnY = Infinity, mxY = -Infinity;
-            const pts: { x: number; y: number }[] = [];
-            for (const path of c.image.outlinePoints) for (const p of path) pts.push({ x: c.x + p.x, y: c.y + p.y });
-            for (const p of c.image.pins) pts.push({ x: c.x + p.x, y: c.y + p.y });
-            if (pts.length >= 2) {
-              for (const p of pts) {
-                if (p.x < mnX) mnX = p.x; if (p.x > mxX) mxX = p.x;
-                if (p.y < mnY) mnY = p.y; if (p.y > mxY) mxY = p.y;
+        // status 只在值变了才更新（每帧调等于 60fps DOM 更新）
+        if (milX !== lastMilX || milY !== lastMilY || curScale !== lastScale) {
+          lastMilX = milX; lastMilY = milY; lastScale = curScale;
+          statusAPI.update(curScale, milX, milY, boardData.dsnUnit);
+        }
+
+        // hover 器件检测：用预计算的 bbox（parse 时一次性算好）
+        let hitIdx = -1;
+        const bboxes = boardData.compBBoxes;
+        for (let i = 0; i < bboxes.length; i++) {
+          const b = bboxes[i];
+          if (milX >= b.wx1 && milX <= b.wx2 && milY >= b.wy1 && milY <= b.wy2) { hitIdx = i; break; }
+        }
+
+        if (hitIdx >= 0) {
+          const hit = boardData.components[hitIdx];
+          if (hoverCompRef === hit.refdes) return;  // 目标没变就不动
+          hoverCompRef = hit.refdes;
+
+          // via 清空
+          if (hoverViaIdx >= 0) { hoverViaIdx = -1; }
+
+          const pinPts: { x: number; y: number }[] = [];
+          if (hit.image) for (const p of hit.image.pins) pinPts.push({ x: hit.x + p.x, y: hit.y + p.y });
+
+          const HIT_WIRE_TOL = 60;
+          hoverHighlightWires.clear();
+          for (let i = 0; i < boardData.wires.length; i++) {
+            const w = boardData.wires[i];
+            for (const pt of pinPts) {
+              if (nearSegmentEndpoint(pt.x, pt.y, w, HIT_WIRE_TOL)) {
+                hoverHighlightWires.add(i); break;
               }
-              // 给点 padding（器件轮廓外一圈也算命中）
-              wx1 = mnX - 10; wx2 = mxX + 10;
-              wy1 = mnY - 10; wy2 = mxY + 10;
             }
           }
-          // 注意: dsn 里 y 向下为正（mil），但我们显示时翻转了 y。
-          // hover 时 milY = -wp.y/unitScale，和原始 dsn y 同方向（向下正）
-          if (milX >= wx1 && milX <= wx2 && milY >= wy1 && milY <= wy2) { hit = c; break; }
-        }
 
-        if (!hit) { clearHover(); return; }
-
-        if (hoverCompRef === hit.refdes) return;  // 目标没变就不动
-
-        hoverCompRef = hit.refdes;
-        const pinPts: { x: number; y: number }[] = [];
-        if (hit.image) for (const p of hit.image.pins) pinPts.push({ x: hit.x + p.x, y: hit.y + p.y });
-
-        const HIT_WIRE_TOL = 60;
-        hoverHighlightWires.clear();
-        for (let i = 0; i < boardData.wires.length; i++) {
-          const w = boardData.wires[i];
-          for (const pt of pinPts) {
-            if (nearSegmentEndpoint(pt.x, pt.y, w, HIT_WIRE_TOL)) {
-              hoverHighlightWires.add(i); break;
+          // 金色 outline 高亮
+          if (hoverOutlineRef && viewport) { viewport.removeChild(hoverOutlineRef); hoverOutlineRef.destroy(); }
+          const outline = new PIXI.Graphics();
+          hoverOutlineRef = outline;
+          if (hit.image?.outlinePoints?.length) {
+            const s = boardData.unitScale;
+            outline.lineStyle(2, 0xffcc33, 0.9);
+            for (const path of hit.image.outlinePoints) {
+              const first = { x: (hit.x + path[0].x) * s, y: -(hit.y + path[0].y) * s };
+              outline.moveTo(first.x, first.y);
+              for (let i = 1; i < path.length; i++) {
+                const pt = { x: (hit.x + path[i].x) * s, y: -(hit.y + path[i].y) * s };
+                outline.lineTo(pt.x, pt.y);
+              }
+              outline.closePath();
             }
+            outline.lineStyle(5, 0xffcc33, 0.3);
+            for (const path of hit.image.outlinePoints) {
+              const first = { x: (hit.x + path[0].x) * s, y: -(hit.y + path[0].y) * s };
+              outline.moveTo(first.x, first.y);
+              for (let i = 1; i < path.length; i++) {
+                const pt = { x: (hit.x + path[i].x) * s, y: -(hit.y + path[i].y) * s };
+                outline.lineTo(pt.x, pt.y);
+              }
+              outline.closePath();
+            }
+          } else {
+            const box = 50 * boardData.unitScale;
+            outline.lineStyle(2, 0xffcc33, 0.9);
+            outline.drawRect(hit.x * boardData.unitScale - box, -hit.y * boardData.unitScale - box, box * 2, box * 2);
+            outline.lineStyle(5, 0xffcc33, 0.3);
+            outline.drawRect(hit.x * boardData.unitScale - box, -hit.y * boardData.unitScale - box, box * 2, box * 2);
           }
-        }
+          viewport.addChild(outline);
 
-        // 加 outline
-        if (hoverOutlineRef && viewport) {
-          viewport.removeChild(hoverOutlineRef);
-          hoverOutlineRef.destroy();
-        }
-        const outline = new PIXI.Graphics();
-        hoverOutlineRef = outline;
-        if (hit.image?.outlinePoints?.length) {
-          outline.lineStyle(2, 0xffcc33, 0.9);
-          for (const path of hit.image.outlinePoints) {
-            const first = { x: (hit.x + path[0].x) * boardData.unitScale, y: -(hit.y + path[0].y) * boardData.unitScale };
-            outline.moveTo(first.x, first.y);
-            for (let i = 1; i < path.length; i++) {
-              const pt = { x: (hit.x + path[i].x) * boardData.unitScale, y: -(hit.y + path[i].y) * boardData.unitScale };
-              outline.lineTo(pt.x, pt.y);
-            }
-            outline.closePath();
-          }
-          outline.lineStyle(5, 0xffcc33, 0.3);
-          for (const path of hit.image.outlinePoints) {
-            const first = { x: (hit.x + path[0].x) * boardData.unitScale, y: -(hit.y + path[0].y) * boardData.unitScale };
-            outline.moveTo(first.x, first.y);
-            for (let i = 1; i < path.length; i++) {
-              const pt = { x: (hit.x + path[i].x) * boardData.unitScale, y: -(hit.y + path[i].y) * boardData.unitScale };
-              outline.lineTo(pt.x, pt.y);
-            }
-            outline.closePath();
-          }
+          ensureHoverOverlay();
+
+          const hitBack = hit.side === 'back' ? '底层' : '顶层';
+          const pinCount = hit.image?.pins.length ?? 0;
+          const html = `<b style="color:#9ec">${hit.refdes}</b>  ·  ${hitBack}\n位置: ${hit.x.toFixed(2)}, ${hit.y.toFixed(2)} mil\n旋转: ${hit.rotation}°\n焊盘数: ${pinCount}`
+            + (hit.image?.imageId ? `\n封装: ${hit.image.imageId}` : '')
+            + (hoverHighlightWires.size > 0 ? `\n近邻走线: ${hoverHighlightWires.size} 段` : '');
+          tooltipAPI?.show(domMouseX, domMouseY, html);
         } else {
-          const box = 50 * boardData.unitScale;
-          outline.lineStyle(2, 0xffcc33, 0.9);
-          outline.drawRect(hit.x * boardData.unitScale - box, -hit.y * boardData.unitScale - box, box * 2, box * 2);
-          outline.lineStyle(5, 0xffcc33, 0.3);
-          outline.drawRect(hit.x * boardData.unitScale - box, -hit.y * boardData.unitScale - box, box * 2, box * 2);
+          // 没命中组件 → 试试 via
+          const VIA_TOL = 25;
+          let viaHit = -1;
+          for (let i = 0; i < boardData.vias.length; i++) {
+            const v = boardData.vias[i];
+            const dx = Math.abs(milX - v.x), dy = Math.abs(milY - v.y);
+            if (dx < VIA_TOL && dy < VIA_TOL) { viaHit = i; break; }
+          }
+
+          if (viaHit >= 0) {
+            if (hoverViaIdx === viaHit) return;  // 没变
+            hoverViaIdx = viaHit;
+            if (hoverCompRef) { hoverCompRef = null; hoverHighlightWires.clear(); ensureHoverOverlay(); }
+
+            if (hoverOutlineRef && viewport) { viewport.removeChild(hoverOutlineRef); hoverOutlineRef.destroy(); }
+            const v = boardData.vias[viaHit];
+            const vg = new PIXI.Graphics();
+            hoverOutlineRef = vg;
+            const vpx = v.x * boardData.unitScale, vpy = -v.y * boardData.unitScale;
+            const ringR = Math.max(10, v.padstack ? 18 : 12) * boardData.unitScale;
+            vg.lineStyle(3, 0xffcc33, 1);
+            vg.drawCircle(vpx, vpy, ringR);
+            vg.lineStyle(6, 0xffcc33, 0.3);
+            vg.drawCircle(vpx, vpy, ringR);
+            viewport.addChild(vg);
+
+            ensureHoverOverlay();
+
+            const html = `<b style="color:#9ec">过孔 Via</b>\n位置: ${v.x.toFixed(2)}, ${v.y.toFixed(2)} mil`
+              + (v.padstack ? `\n焊盘: ${v.padstack}` : '')
+              + (v.startLayer || v.endLayer ? `\n层: ${v.startLayer ?? '?'} → ${v.endLayer ?? '?'}` : '');
+            tooltipAPI?.show(domMouseX, domMouseY, html);
+          } else {
+            // 都没命中 → 清空 hover
+            if (hoverCompRef || hoverViaIdx >= 0 || hoverHighlightWires.size > 0) clearHover();
+          }
         }
-        viewport.addChild(outline);
-
-        rerenderLayers();
-
-        const hitBack = hit.side === 'back' ? '底层' : '顶层';
-        const pinCount = hit.image?.pins.length ?? 0;
-        const html = `<b style="color:#9ec">${hit.refdes}</b>  ·  ${hitBack}\n位置: ${hit.x.toFixed(2)}, ${hit.y.toFixed(2)} mil\n旋转: ${hit.rotation}°\n焊盘数: ${pinCount}`
-          + (hit.image?.imageId ? `\n封装: ${hit.image.imageId}` : '')
-          + (hoverHighlightWires.size > 0 ? `\n近邻走线: ${hoverHighlightWires.size} 段` : '');
-        tooltipAPI?.show(sx, sy, html);
       });
     } catch (err) {
       console.error('[dsn-preview] render error', err);
