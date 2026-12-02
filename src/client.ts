@@ -652,7 +652,7 @@ function extractBoundaryPointsFromDsnts(bd: any): { x: number; y: number }[] {
   const paths = bd?.paths ?? bd?._paths ?? [];
   for (const p of paths) {
     const coords = p?.coordinates ?? p?._coordinates ?? [];
-    const pts = coordPairs(coords, p?.width !== undefined || p?._width !== undefined);
+    const pts = coordPairs(coords, (p?.width ?? p?._width ?? 0) > 0);
     if (pts.length >= 2) all.push(pts);
   }
   const rects = bd?.rects ?? bd?._rects ?? [];
@@ -697,7 +697,7 @@ function extractPathsFromChildrenDsnts(children: any, opts?: { skipVirtualLayer?
     }
     if (Array.isArray(c.coordinates) || Array.isArray(c._coordinates)) {
       const coords = c.coordinates ?? c._coordinates;
-      const skipFirst = (c.width !== undefined || c._width !== undefined);
+      const skipFirst = ((c.width ?? c._width ?? 0) as number) > 0;
       const pts = coordPairs(coords, skipFirst);
       if (pts.length >= 2) result.push(pts);
       continue;
@@ -1442,6 +1442,7 @@ export default function DsnPreview(props: { dsnText: string }) {
       for (const poly of data.polys) for (const p of poly.points) accumulate([p]);
 
       if (isFinite(minX) && (maxX - minX) > 1 && (maxY - minY) > 1) {
+        console.log('[dsn] fit bbox px:', minX.toFixed(0), minY.toFixed(0), '->', maxX.toFixed(0), maxY.toFixed(0), 'size:', (maxX-minX).toFixed(0), 'x', (maxY-minY).toFixed(0));
         viewport.fit(true, maxX - minX, maxY - minY);
         viewport.moveCenter((minX + maxX) / 2, (minY + maxY) / 2);
       } else {
