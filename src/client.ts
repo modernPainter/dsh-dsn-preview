@@ -365,11 +365,12 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
   for (const [id, ps] of Object.entries(tokenPadstacks)) padstacks[id] = ps;
 
   if (dsntsOk && root) {
-    unit = unit ?? root.unit;
-    const structure = root.structure;
-    const placement = root.placement;
-    const library = root.library;
-    const wiring = root.wiring;
+    unit = unit ?? root.unit ?? root._sxUnit;
+    // dsnts 顶层用 _sx* 前缀
+    const structure = root.structure ?? root._sxStructure ?? root._structure;
+    const placement = root.placement ?? root._sxPlacement ?? root._placement;
+    const library = root.library ?? root._sxLibrary ?? root._library;
+    const wiring = root.wiring ?? root._sxWiring ?? root._wiring;
 
     if (!structure) warnings.push('缺少 structure section（板框/层定义）');
     if (!placement) warnings.push('缺少 placement section（器件贴装位置）');
@@ -413,12 +414,12 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
 
     // library images
     const imageMap = new Map<string, FootprintShape>();
-    const images: any[] = library?.images ?? [];
+    const images: any[] = library?.images ?? library?._images ?? [];
     for (const img of images) {
-      const id: string = img.imageId ?? '';
+      const id: string = img.imageId ?? img._imageId ?? '';
       if (!id) continue;
       const shape: FootprintShape = { outlinePoints: [], pins: [] };
-      for (const p of (img.pins ?? [])) {
+      for (const p of (img.pins ?? img._pins ?? [])) {
         let x: number | undefined, y: number | undefined, pinId: string | undefined, padstackId: string | undefined;
         if (typeof p === 'string') {
           const parsed = parsePinString(p);
@@ -428,22 +429,23 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
         }
         if (x !== undefined && y !== undefined) shape.pins.push({ x, y, pinId, padstackId });
       }
-      for (const o of (img.outlines ?? [])) {
+      // dsnts: outlines 在 _outlines 数组里（每个元素是 token='outline'，内部有 polygon/path）
+      const outlines: any[] = img.outlines ?? img._outlines ?? [];
+      for (const o of outlines) {
         if (typeof o === 'string') {
           const pts = parseOutlineString(o);
           if (pts.length >= 2) shape.outlinePoints.push(pts);
         } else {
-          const paths = extractPathsFromChildrenDsnts(
-            typeof o?.getChildren === 'function' ? o.getChildren() : (o?.otherChildren ?? o?._otherChildren ?? [])
-          );
-          for (const path of paths) shape.outlinePoints.push(path);
+          const children = o?.otherChildren ?? o?._otherChildren ?? [];
+          const paths = extractPathsFromChildrenDsnts(children);
+          for (const path of paths) if (path.length >= 2) shape.outlinePoints.push(path);
         }
       }
       imageMap.set(id, shape);
     }
 
     // placement
-    const comps: any[] = placement?.components ?? [];
+    const comps: any[] = placement?.components ?? placement?._components ?? [];
     for (const comp of comps) {
       const imageId: string = comp.imageId ?? comp._imageId ?? '';
       const places: any[] = comp.places ?? comp._places ?? [];
