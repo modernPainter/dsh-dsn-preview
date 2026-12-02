@@ -51,7 +51,7 @@ function extractWrappingToken(tokens: string[], name: string): string[] {
 // ---- 类型 ----
 interface FootprintShape {
   outlinePoints: { x: number; y: number }[][];
-  pins: { x: number; y: number; padstackId?: string; pinId?: string }[];
+  pins: { x: number; y: number; padstackId?: string; pinId?: string; rotation?: number }[];
 }
 interface ComponentInstance {
   refdes: string;
@@ -62,7 +62,7 @@ interface ComponentInstance {
 }
 interface WireSegment { x1: number; y1: number; x2: number; y2: number; layer?: string; width?: number; netId?: string; }
 interface ViaPoint { x: number; y: number; padstack?: string; startLayer?: string; endLayer?: string; }
-interface PadstackDef { id: string; drill?: number; shapes: { type: string; radius?: number; w?: number; h?: number }[]; }
+interface PadstackDef { id: string; drill?: number; shapes: { type: string; radius?: number; w?: number; h?: number; polygon?: { x: number; y: number }[] }[]; }
 interface PolyfillRegion { points: { x: number; y: number }[]; layer: string; }
 interface BoardLayer { name: string; type: string; color: number; alpha: number; }
 interface BoardData {
@@ -89,7 +89,7 @@ function getUnitToPx(unit: string | undefined): number {
   const u = (unit || 'mil').toLowerCase().replace(/s$/, '');
   return (UNIT_TO_MIL[u] ?? UNIT_TO_MIL.mil) * RENDER_SCALE;
 }
-function parseNumber(v: unknown): number { const n = Number(v); return Number.isFinite(n) ? n : 0; }
+function parseNumber(v: unknown): number { const n = Number(v); return Number.isFinite(n) ? n : NaN; }
 
 // layer → {color, alpha} 映射（按名字前缀分类）
 // layer → 配色：wireAlpha 给布线（鲜艳饱和），fillAlpha 给铜皮（透明不挡线）
@@ -135,10 +135,16 @@ function coordPairs(coords: unknown, skipFirst = false): { x: number; y: number 
   for (let i = 0; i + 1 < arr.length; i += 2) pts.push({ x: Number(arr[i]), y: Number(arr[i + 1]) });
   return pts;
 }
-function parsePinString(s: string): { pinId?: string; padstackId?: string; x: number; y: number } | null {
-  const m = s.match(/\(pin\s+(\S+)\s+(\S+)\s+([\-\d.e]+)\s+([\-\d.e]+)/);
+function parsePinString(s: string): { pinId?: string; padstackId?: string; x: number; y: number; rotation?: number } | null {
+  // KiCad 格式 1: (pin padstackId pinId x y)
+  // KiCad 格式 2: (pin padstackId (rotate N) pinId x y)
+  const rotMatch = s.match(/\(rotate\s+([\-\d.]+)\)/);
+  const rotation = rotMatch ? Number(rotMatch[1]) : 0;
+  // 去掉 (rotate N) 再匹配主结构
+  const cleaned = s.replace(/\(rotate\s+[\-\d.]+\)/, '').trim();
+  const m = cleaned.match(/\(pin\s+(\S+)\s+(\S+)\s+([\-\d.e]+)\s+([\-\d.e]+)/);
   if (!m) return null;
-  return { pinId: m[1], padstackId: m[2], x: Number(m[3]), y: Number(m[4]) };
+  return { padstackId: m[1], pinId: m[2]?.replace(/^@/, ''), x: Number(m[3]), y: Number(m[4]), rotation };
 }
 function parseOutlineString(s: string): { x: number; y: number }[] {
   const nums = (s.match(/[\-\d.e]+/g) ?? []).map(Number);
@@ -151,6 +157,137 @@ function parseOutlineString(s: string): { x: number; y: number }[] {
   const pts: { x: number; y: number }[] = [];
   for (let i = 0; i + 1 < arr.length; i += 2) pts.push({ x: arr[i], y: arr[i + 1] });
   return pts;
+}
+
+// ---- Pin rotation 预提取（dsnts 吞掉 (rotate N) 子表达式，自己从原始文本拿）----
+// 返回: Map<imageId, Map<pinId, rotation>>
+function extractPinRotationsFromTokens(text: string): Map<string, Map<string, number>> {
+  const result = new Map<string, Map<string, number>>();
+  const tokens = tokenizeSexpr(text);
+
+  // 先找 library section
+  const libRes = findChildrenByToken(tokens, 'library');
+  const fromIdx = libRes.length > 0 ? libRes[0][0] : 0;
+  const toIdx = libRes.length > 0 ? libRes[0][1] : tokens.length;
+
+  // 在 library 里找所有 image
+  const imgRes = findChildrenByToken(tokens, 'image', fromIdx, toIdx);
+  for (const [is, ie] of imgRes) {
+    const imgBody = tokens.slice(is + 2, ie);
+    let imageId = '';
+    for (const t of imgBody) {
+      if (t !== '(' && t !== ')') { imageId = t.replace(/"/g, ''); break; }
+    }
+    if (!imageId) continue;
+
+    const pinRotMap = new Map<string, number>();
+    const pinRes = findChildrenByToken(imgBody, 'pin');
+    for (const [ps, pe] of pinRes) {
+      const pinBody = imgBody.slice(ps + 2, pe);
+      // pin 格式: (pin padstackId (rotate N) pinId x y)
+      let pinId: string | undefined, rotation = 0;
+      let expectPinId = false;
+      for (let i = 0; i < pinBody.length; i++) {
+        const t = pinBody[i];
+        if (t === '(' && pinBody[i + 1] === 'rotate') {
+          // (rotate N) 取数值
+          const numIdx = pinBody.slice(i + 2, pinBody.length).findIndex(x => x !== '(' && x !== ')');
+          if (numIdx >= 0) rotation = Number(pinBody[i + 2 + numIdx]) || 0;
+          // 跳过到匹配 )
+          let depth = 1, j = i + 2;
+          while (j < pinBody.length && depth > 0) {
+            if (pinBody[j] === '(') depth++;
+            else if (pinBody[j] === ')') depth--;
+            j++;
+          }
+          i = j - 1;
+          continue;
+        }
+        if (t === '(') continue;
+        if (t === ')') continue;
+        if (!expectPinId) { expectPinId = true; continue; }
+        pinId = t.replace(/^@/, '');
+        break;
+      }
+      if (pinId && rotation !== 0) pinRotMap.set(pinId, rotation);
+    }
+    if (pinRotMap.size > 0) result.set(imageId, pinRotMap);
+  }
+  return result;
+}
+
+// ---- Padstack 长轴方向检测 ----
+// KiCad 命名: _HxW_ → 第一个数是 Height(Y方向)，第二个是 Width(X方向)（和常规 W×H 相反！）
+// 返回: 'y' | 'x' | null (长轴方向)
+function detectPadstackLongAxis(padstackId: string): 'x' | 'y' | null {
+  // RoundRect[T]Pad_1750x400_um → H=1750, W=400 → H>W → 长轴 Y
+  const m = padstackId.match(/_([\d.]+)x([\d.]+)_/i);
+  if (!m) return null;
+  const h = parseFloat(m[1]), w = parseFloat(m[2]);
+  if (!isFinite(h) || !isFinite(w)) return null;
+  if (Math.abs(h - w) < 0.01) return null; // 正方形，无长轴
+  return h > w ? 'y' : 'x';
+}
+
+// ---- Pin 方向推断（封装内 pin 相对中心的位置 → 需要怎么转 padstack）----
+// 只处理 rotation 还没确定（rotation=0）的 pin
+function inferPinRotations(imageId: string, pins: { x: number; y: number; pinId?: string; rotation?: number; padstackId?: string }[]): void {
+  if (pins.length < 2) return;
+
+  // 算封装中心（所有 pin 平均）
+  let cx = 0, cy = 0;
+  for (const p of pins) { cx += p.x; cy += p.y; }
+  cx /= pins.length; cy /= pins.length;
+
+  // 算 pin 分布的 x/y 标准差，判断是"四边分布(QFP)"还是"两端分布(Res/SOT)"
+  let sx = 0, sy = 0;
+  for (const p of pins) { sx += (p.x - cx) ** 2; sy += (p.y - cy) ** 2; }
+  sx = Math.sqrt(sx / pins.length); sy = Math.sqrt(sy / pins.length);
+
+  // 四边分布特征: sx 和 sy 都大（pin 在 X 和 Y 方向都分散）
+  // 两端分布特征: sx 或 sy 其中一个远大于另一个
+  const aspect = Math.max(sx, sy) / Math.min(sx, sy);
+  const isSidesLayout = aspect < 2.5; // QFP/LQFP: 四边分布
+
+  for (const p of pins) {
+    if ((p.rotation ?? 0) !== 0) continue; // 已有 rotation 就跳过
+    if (!p.padstackId) continue;
+    const longAxis = detectPadstackLongAxis(p.padstackId);
+    if (!longAxis) continue; // 正方形或圆形 padstack 不需要推断
+
+    // pin 相对中心的方向向量
+    const dx = p.x - cx, dy = p.y - cy;
+
+    if (isSidesLayout) {
+      // 四边分布（QFP）: 判断 pin 在哪个边
+      // 左侧: dx < -dx阈值 && |dx| > |dy|
+      // 右侧: dx > dx阈值 && |dx| > |dy|
+      // 顶部: dy > dy阈值 && |dy| > |dx|
+      // 底部: dy < -dy阈值 && |dy| > |dx|
+      const horizEdge = Math.abs(dx) > Math.abs(dy);
+      // 需要 padstack 长轴沿所在边的**法向**
+      // 左侧/右侧: 法向是 X → padstack 应该长轴 X
+      // 顶部/底部: 法向是 Y → padstack 应该长轴 Y
+      const targetAxis = horizEdge ? 'x' : 'y';
+      if (longAxis !== targetAxis) {
+        // padstack 原生长轴跟目标不一样 → 转 90°
+        // 左侧需要长轴 X（原长轴 Y）→ rotate 90° 或 -90° 都行
+        // 实际方向: Y up 坐标系，rotate 90° 后 Y 变 -X，X 变 Y → 对长轴方向来说 90° 和 -90° 等效
+        p.rotation = 90;
+      }
+    } else {
+      // 两端分布（Res/SOT）
+      const isHoriz = sx > sy; // 水平两端（Res 横着）
+      // 两个 pin 在同一条线上，padstack 长轴应该**垂直**于 pin 的连线方向
+      // 但 Res 的 pin 在同一边（都是上方或都是下方），需要看看...
+      // 简单策略: 两端分布时跟四边分布逻辑一样，看 dx vs dy
+      const horizEdge = Math.abs(dx) > Math.abs(dy) * 1.5;
+      const targetAxis = horizEdge ? 'x' : 'y';
+      if (longAxis !== targetAxis) {
+        p.rotation = 90;
+      }
+    }
+  }
 }
 
 // ---- Padstack 兜底：用 tokenizer 补 dsnts 没暴露的 shape 参数 ----
@@ -191,7 +328,16 @@ function extractPadstacksFromTokens(tokens: string[]): Record<string, PadstackDe
       if (drill) break;
     }
     const shapeBlocks = findChildrenByToken(body, 'shape', 0, body.length);
+    // 只取一个 shape 来渲染（同层的 shape 尺寸一样，画一次就够）
+    // 优先选 top_copper 层，没有就用第一个
+    let targetShape = shapeBlocks[0];
     for (const [ss, se] of shapeBlocks) {
+      const sb = body.slice(ss + 2, se);
+      const layerTok = sb.find((t, i) => i > 0 && !['(', ')'].includes(t) && t.toLowerCase() !== 'shape' && !['circle','rect','rectangle','octagon','polygon'].includes(String(t).toLowerCase()) && isNaN(parseFloat(t)));
+      if (layerTok && /top[_-]?copper/i.test(layerTok)) { targetShape = [ss, se]; break; }
+    }
+    if (targetShape) {
+      const [ss, se] = targetShape;
       const sb = body.slice(ss + 2, se);
       let type = 'circle', radius: number | undefined, w: number | undefined, h: number | undefined;
       // KiCad 格式：(shape (circle LAYER RADIUS)) → sb = ['(', 'circle', 'top_copper', '889', ')']
@@ -199,25 +345,41 @@ function extractPadstacksFromTokens(tokens: string[]): Record<string, PadstackDe
       // 先去掉括号，再过滤 layer 名（非数字非 shape type 的 token）
       const clean = sb.filter(t => t !== '(' && t !== ')');
       let t0 = String(clean[0] ?? '').toLowerCase();
-      // 如果 t0 不是 shape type，找第一个是 type 的 token
-      if (!['circle', 'rect', 'rectangle', 'octagon'].includes(t0)) {
+      const SHAPE_TYPES = ['circle', 'rect', 'rectangle', 'octagon', 'polygon'];
+      if (!SHAPE_TYPES.includes(t0)) {
         for (const c of clean) {
           const cl = String(c).toLowerCase();
-          if (['circle', 'rect', 'rectangle', 'octagon'].includes(cl)) { t0 = cl; break; }
+          if (SHAPE_TYPES.includes(cl)) { t0 = cl; break; }
         }
       }
       // 跳过 shape type 和 layer 名，找纯数字参数
-      const nums = clean.filter(t => {
-        const n = parseNumber(t); return Number.isFinite(n) && String(t) !== String(n);
-      }).map(t => parseNumber(t));
+      // DSN shape 有多种格式：
+      //   circle/octagon:  nums[0] = 直径 → radius = 直径/2
+      //   rect 角坐标(4):   nums = [x1 y1 x2 y2]  → w = x2-x1, h = y2-y1（中心已在原点）
+      //   rect w/h(2):      nums = [w h]
+      //   polygon:          nums 是交替的 x,y 坐标点数组
+      const nums = clean.filter(t => Number.isFinite(parseNumber(t))).map(t => parseNumber(t));
       if (t0 === 'rect' || t0 === 'rectangle') {
         type = 'rect';
-        if (nums.length >= 2) { w = nums[0]; h = nums[1]; }
+        if (nums.length >= 4) {
+          // KiCad 格式：(rect LAYER x1 y1 x2 y2) 角坐标
+          w = nums[2] - nums[0];
+          h = nums[3] - nums[1];
+        } else if (nums.length >= 2) {
+          // Allegro 格式：(rect LAYER w h)
+          w = nums[0];
+          h = nums[1];
+        }
       } else if (t0 === 'octagon' || t0 === 'circle') {
         type = t0;
-        if (nums.length >= 1) radius = nums[0];
+        if (nums.length >= 1) radius = nums[0] / 2;  // 直径 → 半径
+      } else if (t0 === 'polygon') {
+        type = 'polygon';
+        const poly: { x: number; y: number }[] = [];
+        for (let i = 0; i + 1 < nums.length; i += 2) poly.push({ x: nums[i], y: nums[i + 1] });
+        if (poly.length >= 3) shapes.push({ type, polygon: poly });
       }
-      shapes.push({ type, radius, w, h });
+      if (type !== 'polygon') shapes.push({ type, radius, w, h });
     }
     result[id] = { id, shapes, drill };
   }
@@ -361,6 +523,10 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
   const warnings: string[] = [];
   let root: any = null;
   let dsntsOk = false;
+
+  // 先跑 tokenizer 预提取所有 image 的 pin rotation（dsnts 会吞掉 (rotate N) 子表达式）
+  const pinRotationByImage = extractPinRotationsFromTokens(dsnText);
+
   try {
     root = parseSpectraDsn(dsnText);
     dsntsOk = true;
@@ -417,45 +583,9 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
     }
     for (const w of tokenWires) if (w.layer) layerSet.add(w.layer);
 
-    // padstacks
-    for (const ps of (library?._padstacks ?? [])) {
-      const rawId: string = ps._padstackId ?? ps.padstackId ?? '';
-      const id = rawId.replace(/"/g, '');
-      if (!id) continue;
-      const shapes: PadstackDef['shapes'] = [];
-      for (const s of (ps._shapes ?? ps.shapes ?? [])) {
-        // dsnts shape 不暴露 radius/rect 参数，后续从 tokenizer 兜底补
-        const children = typeof s.getChildren === 'function' ? s.getChildren() : (s._otherChildren ?? s.otherChildren ?? []);
-        let type = 'circle', radius: number | undefined, w: number | undefined, h: number | undefined;
-        if (Array.isArray(children)) {
-          for (const c of children) {
-            if (typeof c !== 'object') continue;
-            const nums = (JSON.stringify(c).match(/"([\-\d.e]+)"/g) ?? []).map((s) => Number(s.slice(1, -1)));
-            if (c.token === 'circle') { type = 'circle'; if (nums.length > 0) radius = nums[0]; }
-            else if (c.token === 'rect') { type = 'rect'; if (nums.length >= 2) { w = nums[0]; h = nums[1]; } }
-          }
-        }
-        shapes.push({ type, radius, w, h });
-      }
-      let drill: number | undefined;
-      const dsDrill = ps._drill ?? ps.drill ?? ps._drillSize ?? ps.drillSize;
-      if (typeof dsDrill === 'number') {
-        drill = dsDrill;
-      } else {
-        // fallback: 从 padstack 名字解析 —— KiCad Via[0-3]_800:400_um
-        const nameDrill = id.match(/_(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)_/);
-        if (nameDrill) {
-          const holeD = Number(nameDrill[2]);
-          if (holeD > 0) drill = holeD;
-          // shapes 没 radius 时也从名字补
-          if (shapes.length > 0 && !shapes.some(s => s.radius || (s.w && s.h))) {
-            const padD = Number(nameDrill[1]);
-            if (padD > 0) shapes[0] = { ...shapes[0], radius: padD / 2 };
-          }
-        }
-      }
-      padstacks[id] = { id, shapes, drill };
-    }
+    // padstacks — 跳过 dsnts 路径，tokenizer 已经能正确解析 shape 参数（radius/w/h）
+    // dsnts 的 _padstacks 也有 37 个，但 shape 里不含 radius，会覆盖 tokenizer 结果
+    // 所以直接用 tokenizer 的，只从 dsnts 补 drill
 
     // library images
     const imageMap = new Map<string, FootprintShape>();
@@ -465,14 +595,36 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
       if (!id) continue;
       const shape: FootprintShape = { outlinePoints: [], pins: [] };
       for (const p of (img.pins ?? img._pins ?? [])) {
-        let x: number | undefined, y: number | undefined, pinId: string | undefined, padstackId: string | undefined;
+        let x: number | undefined, y: number | undefined, pinId: string | undefined, padstackId: string | undefined, rotation: number = 0;
         if (typeof p === 'string') {
           const parsed = parsePinString(p);
-          if (parsed) { x = parsed.x; y = parsed.y; pinId = parsed.pinId; padstackId = parsed.padstackId; }
+          if (parsed) { x = parsed.x; y = parsed.y; pinId = parsed.pinId; padstackId = parsed.padstackId; rotation = parsed.rotation ?? 0; }
         } else if (p && typeof p === 'object') {
           x = p.x ?? p._x; y = p.y ?? p._y; pinId = p.pinId ?? p._pinId; padstackId = p.padstackId ?? p._padstackId;
+          // rotation 可能是顶层 _rotation（dsnts 没解析出来通常是 undefined），
+          // 也可能在 _otherChildren 里包含 {token:'rotate', ...} 子对象
+          if (p._rotation !== undefined && p._rotation !== null && !Number.isNaN(Number(p._rotation))) rotation = Number(p._rotation);
+          if (rotation === 0 && p._otherChildren) {
+            for (const child of (p._otherChildren ?? [])) {
+              if (child && (child.token ?? child._token) === 'rotate') {
+                const r = child._rotation ?? child.rotation ?? child._angle ?? child.angle;
+                if (r !== undefined && r !== null) rotation = Number(r);
+                const rVal = (child._children ?? child.children ?? []).map((c: any) => typeof c === 'number' ? c : Number(c)).find((v: number) => Number.isFinite(v));
+                if (rotation === 0 && rVal !== undefined) rotation = rVal;
+                break;
+              }
+            }
+          }
+          // dsnts 吞掉了 (rotate N) —— 从 tokenizer 预提取的表里补
+          if (rotation === 0 && pinId) {
+            const imgMap = pinRotationByImage.get(id);
+            if (imgMap) {
+              const r = imgMap.get(pinId);
+              if (r !== undefined) rotation = r;
+            }
+          }
         }
-        if (x !== undefined && y !== undefined) shape.pins.push({ x, y, pinId, padstackId });
+        if (x !== undefined && y !== undefined) shape.pins.push({ x, y, pinId, padstackId, rotation });
       }
       // dsnts: outlines 在 _outlines 数组里（每个元素是 token='outline'，内部有 polygon/path）
       const outlines: any[] = img.outlines ?? img._outlines ?? [];
@@ -486,6 +638,8 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
           for (const path of paths) if (path.length >= 2) shape.outlinePoints.push(path);
         }
       }
+      // pin 方向推断（封装内位置 → padstack 应该朝哪伸）
+      inferPinRotations(id, shape.pins);
       imageMap.set(id, shape);
     }
 
@@ -638,6 +792,13 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
     warnings.push('文件中未识别到任何有效图形数据');
   }
 
+  // DEBUG: padstack final state
+  const totalPads = Object.keys(padstacks).length;
+  const withRadius = Object.values(padstacks).filter(p => p.shapes.some(s => s.radius || (s.w && s.h) || s.polygon)).length;
+  console.log(`[dsn] PADSTACKS FINAL: total=${totalPads} withRadius=${withRadius}`);
+  for (const [id, ps] of Object.entries(padstacks).slice(0, 2)) {
+    console.log(' ', id, JSON.stringify(ps));
+  }
   console.log('[dsn] PARSE STATS: boundary=', boundary.length, 'components=', components.length, 'wires=', wires.length, 'vias=', vias.length, 'polys=', polys.length, 'layers=', layers.length, 'unit=', unit, 'scale=', scale);
   const wlMap: Record<string, number> = {};
   for (const w of wires) { const ln = w.layer || '(empty)'; wlMap[ln] = (wlMap[ln] ?? 0) + 1; }
@@ -875,7 +1036,8 @@ function drawComponent(container: PIXI.Container, comp: ComponentInstance, scale
   const cy = -comp.y * scale;
   const radians = (-comp.rotation * Math.PI) / 180;
   const isBack = comp.side === 'back';
-  const bodyColor = isBack ? 0x5b9bd5 : 0x81c784;
+  // 深墨绿/深蓝灰做底，让 pad 亮白"浮"出来（参考 KiCad 风格）
+  const bodyColor = isBack ? 0x2a3d55 : 0x2a3d2e;
 
   const node = new PIXI.Container();
   node.position.set(cx, cy);
@@ -901,8 +1063,8 @@ function drawComponent(container: PIXI.Container, comp: ComponentInstance, scale
   }
 
   if (comp.image && comp.image.outlinePoints.length > 0) {
-    // 用真实 outline 路径（只填充，不画边框——避免出现细细的线）
-    g.beginFill(bodyColor, 0.55);
+    // 深色底半透明填充（alpha 0.5），底下线路还能看到，pad 白色浮在上面
+    g.beginFill(bodyColor, 0.5);
     g.lineStyle(0);
     for (const path of comp.image.outlinePoints) {
       const first = { x: path[0].x * scale, y: -path[0].y * scale };
@@ -915,68 +1077,89 @@ function drawComponent(container: PIXI.Container, comp: ComponentInstance, scale
     }
     g.endFill();
   } else {
-    // fallback 方块（只填充，不画边框）
+    // fallback：深色方块
     const wPx = halfW * 2 * scale;
     const hPx = halfH * 2 * scale;
-    g.beginFill(bodyColor, comp.image ? 0.6 : 0.35);
+    g.beginFill(bodyColor, comp.image ? 0.5 : 0.3);
     g.lineStyle(0);
     g.drawRect(-halfW * scale, -halfH * scale, wPx, hPx);
     g.endFill();
   }
 
   if (comp.image) {
+    let pinTotal = 0, pinHit = 0, pinNoShapes = 0, pinNoRadius = 0;
     for (const pin of comp.image.pins) {
-      const px = pin.x * scale;
-      const py = -pin.y * scale;
-      const ps = pin.padstackId ? padstacks[pin.padstackId] : null;
+      pinTotal++;
+      const pid = pin.padstackId?.replace(/"/g, '');
+      const ps = pid ? padstacks[pid] : null;
+      if (ps) pinHit++;
       const shapes = ps?.shapes ?? [];
-      const bodyG = (g as any);
-      // 先画焊盘金属（半透明黄），再画焊盘轮廓
+      if (shapes.length === 0) pinNoShapes++;
+      if (shapes.length > 0 && !shapes.some(s => s.radius || (s.w && s.h) || s.polygon)) pinNoRadius++;
+
+      // 每个 pin 独立 Container，带 rotation（Y 翻转所以 rotation 取负）
+      const pinNode = new PIXI.Container();
+      pinNode.position.set(pin.x * scale, -pin.y * scale);
+      if (pin.rotation) pinNode.rotation = (-pin.rotation * Math.PI) / 180;
+      const pg = new PIXI.Graphics();
+
+      // 焊盘金属（淡铜色）
       for (const shape of shapes) {
-        g.beginFill(0xffeb99, 1);
-        if (shape.type === 'rect' && shape.w && shape.h) {
+        pg.beginFill(0xbfa250, 1);
+        if (shape.type === 'polygon' && shape.polygon) {
+          // DSN Y-up → PIXI Y-down：y 取负
+          const verts = shape.polygon.map(p => [p.x * scale, -p.y * scale]).flat();
+          pg.drawPolygon(verts);
+        } else if (shape.type === 'rect' && shape.w && shape.h) {
           const w = shape.w * scale, h = shape.h * scale;
-          g.drawRect(px - w / 2, py - h / 2, w, h);
+          pg.drawRect(-w / 2, -h / 2, w, h);
         } else if (shape.type === 'octagon' && shape.radius) {
           const r = shape.radius * scale;
           const pts: { x: number; y: number }[] = [];
           for (let i = 0; i < 8; i++) {
             const a = (i / 8) * Math.PI * 2 - Math.PI / 8;
-            pts.push({ x: px + r * Math.cos(a), y: py + r * Math.sin(a) });
+            pts.push({ x: r * Math.cos(a), y: -r * Math.sin(a) });
           }
-          g.drawPolygon(pts.flatMap(p => [p.x, p.y]));
+          pg.drawPolygon(pts.flatMap(p => [p.x, p.y]));
         } else if (shape.radius) {
-          g.drawCircle(px, py, shape.radius * scale);
+          pg.drawCircle(0, 0, shape.radius * scale);
         } else {
-          g.drawCircle(px, py, 10 * scale);
+          pg.drawCircle(0, 0, 10 * scale);
         }
-        g.endFill();
+        pg.endFill();
       }
-      // 无 padstack 定义 fallback
+      // fallback
       if (shapes.length === 0) {
-        g.beginFill(0xffeb99, 1);
-        g.drawCircle(px, py, 10 * scale);
-        g.endFill();
+        pg.beginFill(0xbfa250, 1);
+        pg.drawCircle(0, 0, 10 * scale);
+        pg.endFill();
       }
       // 描边
-      const strokeShape = shapes.find(s => s.type === 'rect' && s.w && s.h) ?? shapes.find(s => s.radius);
-      if (strokeShape?.type === 'rect' && strokeShape.w && strokeShape.h) {
+      const strokeShape = shapes.find(s => s.type === 'polygon' && s.polygon)
+        ?? shapes.find(s => s.type === 'rect' && s.w && s.h)
+        ?? shapes.find(s => s.radius);
+      pg.lineStyle(0.5, 0x3a3a3a, 0.7);
+      if (strokeShape?.type === 'polygon' && strokeShape.polygon) {
+        const verts = strokeShape.polygon.map(p => [p.x * scale, -p.y * scale]).flat();
+        pg.drawPolygon(verts);
+      } else if (strokeShape?.type === 'rect' && strokeShape.w && strokeShape.h) {
         const w = strokeShape.w * scale, h = strokeShape.h * scale;
-        g.lineStyle(0.5, 0x333333, 0.6);
-        g.drawRect(px - w / 2, py - h / 2, w, h);
+        pg.drawRect(-w / 2, -h / 2, w, h);
       } else if (strokeShape?.radius) {
-        g.lineStyle(0.5, 0x333333, 0.6);
-        g.drawCircle(px, py, strokeShape.radius * scale);
+        pg.drawCircle(0, 0, strokeShape.radius * scale);
       }
-      // 钻孔（从 padstack.drill 读，有就画）
+      // 钻孔
       const drillD = ps?.drill ?? 0;
       if (drillD > 0) {
         const drillRpx = Math.max(0.5, (drillD / 2) * scale);
-        g.beginFill(0x0a0a0a, 1);
-        g.drawCircle(px, py, drillRpx);
-        g.endFill();
+        pg.beginFill(0x0a0a0a, 1);
+        pg.drawCircle(0, 0, drillRpx);
+        pg.endFill();
       }
+      pinNode.addChild(pg);
+      node.addChild(pinNode);
     }
+    console.log(`[dsn] PIN RENDER: total=${pinTotal} hit=${pinHit} noShapes=${pinNoShapes} noRadius=${pinNoRadius}`);
   } else {
     g.beginFill(0xffffff, 0.6);
     g.drawCircle(0, 0, 1.5);
