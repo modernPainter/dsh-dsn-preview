@@ -62,7 +62,7 @@ interface ComponentInstance {
 }
 interface WireSegment { x1: number; y1: number; x2: number; y2: number; layer?: string; width?: number; netId?: string; }
 interface ViaPoint { x: number; y: number; padstack?: string; startLayer?: string; endLayer?: string; }
-interface PadstackDef { id: string; shapes: { type: string; radius?: number; w?: number; h?: number }[]; }
+interface PadstackDef { id: string; drill?: number; shapes: { type: string; radius?: number; w?: number; h?: number }[]; }
 interface PolyfillRegion { points: { x: number; y: number }[]; layer: string; }
 interface BoardLayer { name: string; type: string; color: number; alpha: number; }
 interface BoardData {
@@ -163,6 +163,33 @@ function extractPadstacksFromTokens(tokens: string[]): Record<string, PadstackDe
     for (const t of body) { if (t !== '(' && t !== ')') { id = t.replace(/"/g, ''); break; } }
     if (!id) continue;
     const shapes: PadstackDef['shapes'] = [];
+    let drill: number | undefined;
+
+    // 1) 先从名字解析 drill —— KiCad via padstack 命名: Via[0-3]_800:400_um
+    const nameDrill = id.match(/_(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)_/);
+    if (nameDrill) {
+      const padD = Number(nameDrill[1]);
+      const holeD = Number(nameDrill[2]);
+      if (holeD > 0) drill = holeD;
+      // 同时如果 shapes 里没 radius，用名字里的 padD
+      if (shapes.length === 0 && padD > 0) {
+        shapes.push({ type: 'circle', radius: padD / 2 });
+      }
+    }
+
+    // 2) 再从 S-expr (drill ...) 读
+    const drillRes = findChildrenByToken(body, 'drill', 0, body.length);
+    for (const [ds, de] of drillRes) {
+      const db = body.slice(ds + 2, de);
+      const clean = db.filter(t => t !== '(' && t !== ')');
+      const diamIdx = clean.findIndex(t => String(t).toLowerCase() === 'diameter');
+      const numTokens = diamIdx >= 0 ? clean.slice(diamIdx + 1) : clean;
+      for (const t of numTokens) {
+        const n = parseNumber(t);
+        if (Number.isFinite(n) && String(t) !== String(n)) { drill = n; break; }
+      }
+      if (drill) break;
+    }
     const shapeBlocks = findChildrenByToken(body, 'shape', 0, body.length);
     for (const [ss, se] of shapeBlocks) {
       const sb = body.slice(ss + 2, se);
@@ -192,7 +219,7 @@ function extractPadstacksFromTokens(tokens: string[]): Record<string, PadstackDe
       }
       shapes.push({ type, radius, w, h });
     }
-    result[id] = { id, shapes };
+    result[id] = { id, shapes, drill };
   }
   return result;
 }
@@ -392,7 +419,8 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
 
     // padstacks
     for (const ps of (library?._padstacks ?? [])) {
-      const id: string = ps._padstackId ?? ps.padstackId ?? '';
+      const rawId: string = ps._padstackId ?? ps.padstackId ?? '';
+      const id = rawId.replace(/"/g, '');
       if (!id) continue;
       const shapes: PadstackDef['shapes'] = [];
       for (const s of (ps._shapes ?? ps.shapes ?? [])) {
@@ -409,7 +437,24 @@ async function parseBoard(dsnText: string): Promise<BoardData> {
         }
         shapes.push({ type, radius, w, h });
       }
-      padstacks[id] = { id, shapes };
+      let drill: number | undefined;
+      const dsDrill = ps._drill ?? ps.drill ?? ps._drillSize ?? ps.drillSize;
+      if (typeof dsDrill === 'number') {
+        drill = dsDrill;
+      } else {
+        // fallback: 从 padstack 名字解析 —— KiCad Via[0-3]_800:400_um
+        const nameDrill = id.match(/_(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)_/);
+        if (nameDrill) {
+          const holeD = Number(nameDrill[2]);
+          if (holeD > 0) drill = holeD;
+          // shapes 没 radius 时也从名字补
+          if (shapes.length > 0 && !shapes.some(s => s.radius || (s.w && s.h))) {
+            const padD = Number(nameDrill[1]);
+            if (padD > 0) shapes[0] = { ...shapes[0], radius: padD / 2 };
+          }
+        }
+      }
+      padstacks[id] = { id, shapes, drill };
     }
 
     // library images
@@ -772,24 +817,30 @@ function drawWires(g: PIXI.Graphics, wires: WireSegment[], scale: number, enable
 function drawVias(g: PIXI.Graphics, vias: ViaPoint[], scale: number, enabled: boolean, padstacks?: Record<string, PadstackDef>): void {
   if (!enabled) return;
   for (const v of vias) {
-    // 从 padstack 取焊盘半径，否则用 default 10mil
-    let padR = 10, holeR = 5;
+    // 从 padstack 取焊盘半径和钻孔直径
+    let padR = 10, holeD = 0;
     if (v.padstack && padstacks?.[v.padstack]) {
       const ps = padstacks[v.padstack];
       const circle = ps.shapes.find(s => s.type === 'circle');
       if (circle?.radius) padR = circle.radius;
+      if (ps.drill && ps.drill > 0) holeD = ps.drill;
     }
     const p = toPx(v.x, v.y, scale);
     const padRpx = Math.max(1.5, padR * scale);
-    const holeRpx = Math.max(0.8, holeR * scale);
+    const holeRpx = holeD > 0 ? Math.max(0.5, (holeD / 2) * scale) : 0;
+    // 金属焊盘（蓝色实心）
     g.beginFill(0x66aaff, 0.85);
     g.drawCircle(p.x, p.y, padRpx);
     g.endFill();
-    g.beginFill(0x1e1e1e, 1);
-    g.drawCircle(p.x, p.y, holeRpx);
-    g.endFill();
+    // 描边
     g.lineStyle(1, 0x66aaff, 0.9);
     g.drawCircle(p.x, p.y, padRpx);
+    // 钻孔（深色实心，比金属焊盘深）
+    if (holeRpx > 0) {
+      g.beginFill(0x0a0a0a, 1);
+      g.drawCircle(p.x, p.y, holeRpx);
+      g.endFill();
+    }
     // 跨层标注（via 半径够大时才画文字）
     if (padRpx >= 5 && (v.startLayer || v.endLayer)) {
       const s = (v.startLayer ?? '?').slice(0, 5);
@@ -916,6 +967,14 @@ function drawComponent(container: PIXI.Container, comp: ComponentInstance, scale
       } else if (strokeShape?.radius) {
         g.lineStyle(0.5, 0x333333, 0.6);
         g.drawCircle(px, py, strokeShape.radius * scale);
+      }
+      // 钻孔（从 padstack.drill 读，有就画）
+      const drillD = ps?.drill ?? 0;
+      if (drillD > 0) {
+        const drillRpx = Math.max(0.5, (drillD / 2) * scale);
+        g.beginFill(0x0a0a0a, 1);
+        g.drawCircle(px, py, drillRpx);
+        g.endFill();
       }
     }
   } else {
@@ -1362,6 +1421,75 @@ export default function DsnPreview(props: { dsnText: string }) {
         layerPanel = createLayerPanel(wrap, data.layers, (set, v) => {
           enabledLayers = set; viasOn = v; rerenderLayers();
         });
+      }
+
+      // --- 键盘快捷键 ---
+      if (!(window as any).__dsnKeyHandlerRegistered) {
+        (window as any).__dsnKeyHandlerRegistered = true;
+        const onKey = (ev: KeyboardEvent) => {
+          if (!boardData || !layerPanel) return;
+          const layers = boardData.layers;
+          const key = ev.key.toLowerCase();
+          // 不要拦截输入框
+          const target = ev.target as HTMLElement;
+          if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+
+          if (/^[1-9]$/.test(key)) {
+            const idx = parseInt(key, 10) - 1;
+            if (idx < layers.length) {
+              const name = layers[idx].name;
+              if (enabledLayers.has(name)) enabledLayers.delete(name); else enabledLayers.add(name);
+              syncLayerPanelCheckboxes();
+              rerenderLayers();
+            }
+          } else if (key === '0') {
+            enabledLayers.clear();
+            viasOn = false;
+            syncLayerPanelCheckboxes();
+            rerenderLayers();
+          } else if (key === 'a') {
+            enabledLayers = new Set(layers.map(l => l.name));
+            viasOn = true;
+            syncLayerPanelCheckboxes();
+            rerenderLayers();
+          } else if (key === 'v') {
+            viasOn = !viasOn;
+            syncLayerPanelCheckboxes();
+            rerenderLayers();
+          } else if (key === 'f') {
+            // 切换 fill：全开 ↔ 全关
+            const hasAll = layers.every(l => enabledLayers.has(l.name));
+            if (hasAll) enabledLayers.clear();
+            else layers.forEach(l => enabledLayers.add(l.name));
+            syncLayerPanelCheckboxes();
+            rerenderLayers();
+          } else if (key === 'e') {
+            // 导出 PNG
+            if (app) {
+              const png = app.renderer.plugins.extract.image(app.stage, 'image/png', 1);
+              const a = document.createElement('a');
+              a.href = png.src; a.download = 'dsn-preview.png'; a.click();
+            }
+          } else if (key === 'escape') {
+            // ESC 隐藏 tooltip
+            if (tooltipAPI) tooltipAPI.hide();
+          }
+        };
+        window.addEventListener('keydown', onKey);
+      }
+
+      function syncLayerPanelCheckboxes() {
+        if (!layerPanel || !boardData) return;
+        const cbs = layerPanel.querySelectorAll('label input[type=checkbox]');
+        const layers = boardData.layers;
+        for (let i = 0; i < layers.length && i < cbs.length; i++) {
+          (cbs[i] as HTMLInputElement).checked = enabledLayers.has(layers[i].name);
+        }
+        if (cbs.length > layers.length) {
+          // 最后一个 checkbox 是 via
+          const viaCb = cbs[layers.length] as HTMLInputElement | undefined;
+          if (viaCb) viaCb.checked = viasOn;
+        }
       }
 
       // 导出按钮

@@ -22,7 +22,6 @@ await build({
 });
 
 // client: IIFE，浏览器运行，全部内联打包
-// 不设 globalName，避免覆盖我们手动挂在 window 上的入口
 await build({
   entryPoints: [path.join(__dirname, 'src/client.ts')],
   bundle: true,
