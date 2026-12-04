@@ -450,10 +450,6 @@ function extractPolysFromTokens(tokens: string[]): PolyfillRegion[] {
 
 function extractViaLayers(tokens: string[], vias: ViaPoint[]): void {
   const viaRes = findChildrenByToken(tokens, 'via');
-  if (viaRes.length > 0) {
-    const sample = tokens.slice(viaRes[0][0], Math.min(viaRes[0][1] + 1, tokens.length));
-    console.log('[dsn] first via raw tokens:', sample.slice(0, 40));
-  }
   for (let i = 0; i < viaRes.length && i < vias.length; i++) {
     const [vs, ve] = viaRes[i];
     const body = tokens.slice(vs + 2, ve);
@@ -870,31 +866,6 @@ export async function parseBoard(dsnText: string): Promise<BoardData> {
   for (const v of vias) {
     const R = 25;
     viaBBoxes.push({ wx1: v.x - R, wx2: v.x + R, wy1: v.y - R, wy2: v.y + R });
-  }
-
-  // DEBUG
-  console.log('[dsn] layers:', layers.map(l => l.name));
-  console.log('[dsn] vias sample:', vias.slice(0, 5));
-  const padWithDrill = Object.fromEntries(Object.entries(padstacks).filter(([k,ps]) => ps.drill && ps.drill > 0));
-  console.log('[dsn] padstacks with drill:', padWithDrill);
-  console.log('[dsn] vias with no start/end:', vias.filter(v => !v.startLayer && !v.endLayer).length, '/', vias.length);
-  // component pin padstack 名字采样
-  const compPadNames = new Set<string>();
-  for (const c of components) if (c.image) for (const p of c.image.pins) if (p.padstackId) compPadNames.add(p.padstackId.replace(/"/g,''));
-  const allPadNames = Object.keys(padstacks);
-  console.log('[dsn] comp padstack sample:', [...compPadNames].slice(0, 10));
-  console.log('[dsn] all padstacks:', allPadNames.length, 'total, all names:', allPadNames);
-  console.log('[dsn] comp padstacks vs padstacks:', [...compPadNames].filter(n => !padstacks[n]).length, 'missing padstacks');
-  // bottom_copper 层数据量
-  const bottomWires = wires.filter(w => normalizeLayerName(w.layer) === 'bottom_copper');
-  const bottomPolys = polys.filter(p => normalizeLayerName(p.layer) === 'bottom_copper');
-  const backComps = components.filter(c => c.side === 'back');
-  console.log('[dsn] bottom_copper data:', { wires: bottomWires.length, polys: bottomPolys.length, backComponents: backComps.length, backCompRefdes: backComps.slice(0, 5).map(c => c.refdes) });
-  // 所有 back 组件的 x 范围
-  if (backComps.length > 0) {
-    let minX = Infinity, maxX = -Infinity;
-    for (const c of backComps) { minX = Math.min(minX, c.x); maxX = Math.max(maxX, c.x); }
-    console.log('[dsn] back comps x range:', minX, '->', maxX);
   }
 
   return { boundary, components, compBBoxes, wires, wireBBoxes, vias, viaBBoxes, polys, padstacks, layers, dsnUnit: unit ?? 'mil', unitScale: scale, warnings };

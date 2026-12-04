@@ -68,7 +68,6 @@ export function drawVias(
   enabledLayers: Set<string>,
   padstacks?: Record<string, PadstackDef>,
 ): void {
-  let withHole = 0, shownPad = 0, viaWithLayers = 0;
   for (const v of vias) {
     // 从 padstack 取焊盘半径和钻孔直径
     let padR = 10, holeD = 0;
@@ -85,11 +84,9 @@ export function drawVias(
     // 层过滤：startLayer 或 endLayer 在 enabledLayers 中才画金属焊盘
     const sl = normalizeLayerName(v.startLayer);
     const el = normalizeLayerName(v.endLayer);
-    if (sl && el) viaWithLayers++;
     const showPad = !sl || !el || enabledLayers.has(sl) || enabledLayers.has(el);
 
     if (showPad) {
-      shownPad++;
       // 金属焊盘（蓝色实心）
       g.beginFill(0x66aaff, 0.85);
       g.drawCircle(p.x, p.y, padRpx);
@@ -108,10 +105,8 @@ export function drawVias(
       }
     }
 
-    // 钻孔（始终画！通孔是贯穿全板的物理孔）
-    // 用亮色描边+深色填充，确保在深色/浅色背景都清晰可见
     if (holeRpx > 0) {
-      withHole++;
+      // 钻孔（始终画！通孔是贯穿全板的物理孔）
       g.beginFill(0x3a4a5a, 1);
       g.drawCircle(p.x, p.y, holeRpx);
       g.endFill();
@@ -119,7 +114,7 @@ export function drawVias(
       g.drawCircle(p.x, p.y, holeRpx);
     }
   }
-  console.log(`[dsn] drawVias: total=${vias.length}, withLayers=${viaWithLayers}, showPad=${shownPad}, withHole=${withHole}, scale=${scale}, enabled=[${[...enabledLayers].join(',')}]`);
+  // debug logs removed
 }
 
 export function drawPolyfills(
@@ -315,13 +310,11 @@ export function drawComponentPthPinsOnly(
     const ps = pid ? padstacks[pid] : null;
     if (!ps || !(ps.drill && ps.drill > 0)) continue;  // 只画 PTH pin（有 drill）
 
-    const pinNode = new PIXI.Container();
     const localPinX = pin.x * scale;
     const localPinY = -pin.y * scale;
     const pRot = pin.rotation || 0;
-    pinNode.rotation = (-pRot * Math.PI) / 180;
-    // 先 pin rotation 再 comp rotation
     const pr = (-pRot * Math.PI) / 180;
+    // 先 pin rotation 再 comp rotation，算出 pin 原点的 world 坐标
     const cosP = Math.cos(pr), sinP = Math.sin(pr);
     const px1 = localPinX * cosP - localPinY * sinP;
     const py1 = localPinX * sinP + localPinY * cosP;
@@ -343,8 +336,9 @@ export function drawComponentPthPinsOnly(
       }
     }
     pg.endFill();
-    g.addChild(pg);
     pg.position.set(wx, wy);
+    pg.rotation = radians + pr;  // 总旋转 = comp rotation + pin rotation
+    g.addChild(pg);
   }
 }
 
@@ -355,19 +349,15 @@ export function drawComponentDrills(
   scale: number,
   padstacks: Record<string, PadstackDef>,
 ): void {
-  let totalPins = 0, withPadstack = 0, withDrill = 0;
   for (const comp of components) {
     if (!comp.image) continue;
     const cx = comp.x * scale;
     const cy = -comp.y * scale;
     const radians = (-comp.rotation * Math.PI) / 180;
     for (const pin of comp.image.pins) {
-      totalPins++;
       const pid = pin.padstackId?.replace(/"/g, '');
       const ps = pid ? padstacks[pid] : null;
-      if (ps) withPadstack++;
       const drillD = ps?.drill ?? 0;
-      if (drillD > 0) withDrill++;
       if (drillD <= 0) continue;
       // pin 位置（带 component rotation 和 pin 自身 rotation）
       const localPinX = pin.x * scale;
@@ -391,5 +381,5 @@ export function drawComponentDrills(
       g.drawCircle(px, py, drillRpx);
     }
   }
-  console.log(`[dsn] drawComponentDrills: components=${components.filter(c=>c.image).length}, pins=${totalPins}, withPadstack=${withPadstack}, withDrill=${withDrill}`);
+  // debug logs removed
 }

@@ -76,14 +76,23 @@ export default function DsnPreview(props: { dsnText: string; onSelectionChange?:
       for (const i of selectedIdx) {
         const comp = boardData.components[i];
         if (!comp) continue;
+        const cx = comp.x * s;
+        const cy = -comp.y * s;
+        const radians = (-comp.rotation * Math.PI) / 180;
+        const cosR = Math.cos(radians), sinR = Math.sin(radians);
+        // 先把 outlinePoint 绕原点旋转，再加 comp 坐标
+        const toWorld = (p: { x: number; y: number }) => {
+          const lx = p.x * s, ly = -p.y * s;  // local，Y 翻转
+          return { x: cx + lx * cosR - ly * sinR, y: cy + lx * sinR + ly * cosR };
+        };
         if (comp.image?.outlinePoints?.length) {
           g.beginFill(0xffcc33, 0.2);
           g.lineStyle(3, 0xffdd55, 1);
           for (const path of comp.image.outlinePoints) {
-            const first = { x: (comp.x + path[0].x) * s, y: -(comp.y + path[0].y) * s };
+            const first = toWorld(path[0]);
             g.moveTo(first.x, first.y);
             for (let k = 1; k < path.length; k++) {
-              const pt = { x: (comp.x + path[k].x) * s, y: -(comp.y + path[k].y) * s };
+              const pt = toWorld(path[k]);
               g.lineTo(pt.x, pt.y);
             }
             g.closePath();
@@ -93,7 +102,7 @@ export default function DsnPreview(props: { dsnText: string; onSelectionChange?:
           const box = 50 * s;
           g.beginFill(0xffcc33, 0.2);
           g.lineStyle(3, 0xffdd55, 1);
-          g.drawRect(comp.x * s - box, -comp.y * s - box, box * 2, box * 2);
+          g.drawRect(cx - box, cy - box, box * 2, box * 2);
           g.endFill();
         }
       }
@@ -200,26 +209,6 @@ export default function DsnPreview(props: { dsnText: string; onSelectionChange?:
     const wg = new PIXI.Graphics();
     drawWires(wg, boardData.wires, boardData.unitScale, enabledLayers);
     container.addChild(wg);
-
-    // DEBUG: bottom_copper 数据统计
-    const bcWires = boardData.wires.filter(w => normalizeLayerName(w.layer) === 'bottom_copper');
-    const bcPolys = boardData.polys.filter(p => normalizeLayerName(p.layer) === 'bottom_copper').length;
-    const backComps = boardData.components.filter(c => c.side === 'back');
-    // 看 bottom_copper wires 的宽度分布（找金手指粗线）
-    const widthStats = new Map<number, number>();
-    for (const w of bcWires) { const wid = Math.round((w.width ?? 0)); widthStats.set(wid, (widthStats.get(wid) ?? 0) + 1); }
-    const sortedW = [...widthStats.entries()].sort((a,b) => b[1]-a[1]).slice(0, 8);
-    // 找 board edge 附近的线（x 接近 max board x）
-    let maxBoardX = 0;
-    for (const p of boardData.boundary) maxBoardX = Math.max(maxBoardX, p.x);
-    const edgeWires = bcWires.filter(w => Math.max(w.x1, w.x2) > maxBoardX * 0.8);
-    console.log(`[dsn-render] bottom_copper: wires=${bcWires.length}, polys=${bcPolys}, backComps=${backComps.length}`);
-    console.log(`[dsn-render] bottom_copper wire widths (top 8):`, sortedW);
-    console.log(`[dsn-render] board maxX=${maxBoardX}, edgeArea wires: ${edgeWires.length}`);
-    if (edgeWires.length > 0) {
-      const edgeW = edgeWires[0];
-      console.log(`[dsn-render] edge wire sample:`, { x1: edgeW.x1, y1: edgeW.y1, x2: edgeW.x2, y2: edgeW.y2, width: edgeW.width });
-    }
 
     // 器件（本体按 side 过滤，PTH pin pads 跨层显示）
     const pthPinsG = new PIXI.Graphics();
@@ -681,13 +670,6 @@ export default function DsnPreview(props: { dsnText: string; onSelectionChange?:
         }
 
         drawSelectionOutline();
-        console.log('[dsn] select done:', {
-          comps: [...selectedIdx].length,
-          wires: [...selectedWireIdx].length,
-          vias: [...selectedViaIdx].length,
-          outlineExists: !!selectionOutline,
-          viewportChildren: viewport?.children?.length
-        });
         emitSelection();
       });
 
