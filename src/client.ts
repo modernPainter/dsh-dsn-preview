@@ -54,6 +54,77 @@ export default function DsnPreview(props: { dsnText: string; onSelectionChange?:
   let isSelecting = false;
   let selectStartMil = { x: 0, y: 0 };
 
+  // 右键菜单相关
+  let rightDownX = 0, rightDownY = 0;  // 右键按下位置（用于区分单击/拖拽）
+  let contextMenu: HTMLDivElement | null = null;
+  const RIGHT_CLICK_THRESHOLD = 5;  // 像素，小于此值算单击
+
+  function hideContextMenu() {
+    if (contextMenu && wrap.contains(contextMenu)) wrap.removeChild(contextMenu);
+    contextMenu = null;
+  }
+
+  function showContextMenu(screenX: number, screenY: number) {
+    hideContextMenu();
+    const m = document.createElement('div');
+    m.style.cssText = [
+      'position:absolute',
+      'left:' + (screenX - wrap.getBoundingClientRect().left) + 'px',
+      'top:' + (screenY - wrap.getBoundingClientRect().top) + 'px',
+      'z-index:9999',
+      'background:#2a2a2a',
+      'border:1px solid #4a4a4a',
+      'border-radius:4px',
+      'padding:4px 0',
+      'min-width:140px',
+      'box-shadow:0 2px 10px rgba(0,0,0,0.5)',
+      'font-size:12px',
+      'font-family:system-ui,sans-serif',
+      'color:#e0e0e0',
+      'cursor:default',
+      'user-select:none',
+    ].join(';');
+    const addItem = (text: string, onClick: () => void) => {
+      const item = document.createElement('div');
+      item.textContent = text;
+      item.style.cssText = 'padding:6px 14px;white-space:nowrap;cursor:pointer;';
+      item.addEventListener('mouseenter', () => { item.style.background = '#3a6ea5'; });
+      item.addEventListener('mouseleave', () => { item.style.background = ''; });
+      item.addEventListener('click', () => { hideContextMenu(); onClick(); });
+      m.appendChild(item);
+    };
+    // 暂时只有：全选
+    addItem('全选', () => {
+      if (!boardData) return;
+      selectedIdx.clear(); selectedWireIdx.clear(); selectedViaIdx.clear();
+      for (let i = 0; i < boardData.components.length; i++) {
+        const c = boardData.components[i];
+        if (c.side === 'front' && enabledLayers.has('top_copper')) selectedIdx.add(i);
+        else if (c.side === 'back' && enabledLayers.has('bottom_copper')) selectedIdx.add(i);
+      }
+      for (let i = 0; i < boardData.wires.length; i++) {
+        const w = boardData.wires[i];
+        if (!w.layer) continue;
+        if (enabledLayers.has(normalizeLayerName(w.layer))) selectedWireIdx.add(i);
+      }
+      for (let i = 0; i < boardData.vias.length; i++) {
+        const v = boardData.vias[i];
+        const s = (v.startLayer || '').toLowerCase();
+        const e = (v.endLayer || '').toLowerCase();
+        // start/end 都空视为通孔，只要有可见层就选
+        if ((!s && !e && enabledLayers.size > 0)
+            || (s && enabledLayers.has(s))
+            || (e && enabledLayers.has(e))) {
+          selectedViaIdx.add(i);
+        }
+      }
+      drawSelectionOutline();
+      emitSelection();
+    });
+    wrap.appendChild(m);
+    contextMenu = m;
+  }
+
   function emitSelection() {
     if (!boardData) return;
     const indices = [...selectedIdx];
@@ -443,6 +514,13 @@ export default function DsnPreview(props: { dsnText: string; onSelectionChange?:
 
       // 禁用右键菜单 + 左键选择 / 右键平移
       canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+      // 点击 wrap 其他地方自动隐藏右键菜单（但点击菜单项本身不隐藏，由菜单项自己处理）
+      wrap.addEventListener('pointerdown', (e) => {
+        if (e.button === 0 || e.button === 2) {
+          if (contextMenu && contextMenu.contains(e.target as Node)) return;  // 在菜单项上 → 不拦截
+          hideContextMenu();
+        }
+      });
 
       // 屏幕坐标 → mil 坐标
       const toMil = (clientX: number, clientY: number) => {
@@ -527,12 +605,14 @@ export default function DsnPreview(props: { dsnText: string; onSelectionChange?:
         downMil = mil;
 
         if (e.button === 2) {
-          // 右键平移
-          panning = true;
+          // 右键平移 / 单击菜单（靠移动距离区分）
+          rightDownX = e.clientX; rightDownY = e.clientY;
+          panning = false;  // 先不开启，等 move 距离够了再开
           panStartX = e.clientX; panStartY = e.clientY;
           vpStartX = viewport.position.x; vpStartY = viewport.position.y;
           canvas.setPointerCapture(e.pointerId);
-          canvas.style.cursor = 'grabbing';
+          canvas.style.cursor = 'crosshair';  // 默认手型，移动够了再变 grabbing
+          hideContextMenu();
         } else if (e.button === 0) {
           // 左键：单击 or 框选（先不立即选中，等 move 距离判断）
           isSelecting = true;
@@ -551,6 +631,16 @@ export default function DsnPreview(props: { dsnText: string; onSelectionChange?:
         if (panning) {
           viewport.position.x = vpStartX + (e.clientX - panStartX);
           viewport.position.y = vpStartY + (e.clientY - panStartY);
+          return;
+        }
+
+        // 右键：移动够远才激活拖拽（否则是单击）
+        if (e.buttons === 2 && !panning) {
+          const dr = Math.hypot(e.clientX - rightDownX, e.clientY - rightDownY);
+          if (dr > RIGHT_CLICK_THRESHOLD) {
+            panning = true;
+            canvas.style.cursor = 'grabbing';
+          }
           return;
         }
 
@@ -582,6 +672,12 @@ export default function DsnPreview(props: { dsnText: string; onSelectionChange?:
 
       canvas.addEventListener('pointerup', (e) => {
         if (panning) { panning = false; canvas.style.cursor = 'crosshair'; return; }
+        // 右键单击 → 弹菜单
+        if (e.button === 2) {
+          const dr = Math.hypot(e.clientX - rightDownX, e.clientY - rightDownY);
+          if (dr <= RIGHT_CLICK_THRESHOLD) showContextMenu(e.clientX, e.clientY);
+          return;
+        }
         if (!isSelecting) return;
         isSelecting = false;
 
