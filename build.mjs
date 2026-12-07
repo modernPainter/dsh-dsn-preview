@@ -22,11 +22,13 @@ await build({
 });
 
 // client: IIFE，浏览器运行，全部内联打包
+// globalName: 给独立预览页面用（DSN_PREVIEW.mount / DSN_PREVIEW.apply）
 await build({
   entryPoints: [path.join(__dirname, 'src/client.ts')],
   bundle: true,
   outfile: path.join(__dirname, 'lib/client.js'),
   format: 'iife',
+  globalName: 'DSN_PREVIEW',
   platform: 'browser',
   target: 'es2020',
   logLevel: 'info',

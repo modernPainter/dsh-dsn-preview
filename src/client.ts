@@ -822,19 +822,75 @@ export default function DsnPreview(props: { dsnText: string; onSelectionChange?:
 
   render();
 
-  (wrap as any).__destroy = destroy;
+  // 对外 API：供外部插件（如 dsh-tool-ecad-selection）调用
+  (wrap as any).destroy = destroy;
+
+  (wrap as any).getSelection = () => (wrap as any).__selection;
+
+  (wrap as any).setSelection = (sel: { indices?: number[]; wireIndices?: number[]; viaIndices?: number[] }) => {
+    if (!boardData) return;
+    selectedIdx.clear();
+    selectedWireIdx.clear();
+    selectedViaIdx.clear();
+    for (const i of sel.indices ?? []) selectedIdx.add(i);
+    for (const i of sel.wireIndices ?? []) selectedWireIdx.add(i);
+    for (const i of sel.viaIndices ?? []) selectedViaIdx.add(i);
+    drawSelectionOutline();
+    // 注意：setSelection 不触发 onSelectionChange，避免外部→自己→外部的回环
+    const indices = [...selectedIdx];
+    const refs = indices.map(i => boardData.components[i]?.refdes).filter(Boolean) as string[];
+    const components = indices.map(i => boardData.components[i]).filter(Boolean);
+    (wrap as any).__selection = { indices, refs, components, wireIndices: [...selectedWireIdx], viaIndices: [...selectedViaIdx] };
+  };
+
+  (wrap as any).clearSelection = () => (wrap as any).setSelection({});
+
   return wrap;
 }
 
-(window as any).__DSH_CLIENT_COMPONENTS__ = (window as any).__DSH_CLIENT_COMPONENTS__ || {};
-(window as any).__DSH_CLIENT_COMPONENTS__['dsn-preview'] = DsnPreview;
-
-(window as any).DSH_DSN_PREVIEW = (opts: { dsnText: string; container?: string | HTMLElement }) => {
-  const container = typeof opts.container === 'string'
-    ? document.querySelector(opts.container) ?? document.getElementById('app')
-    : opts.container ?? document.getElementById('app');
-  if (!container) { console.error('[dsn-preview] no container found'); return null; }
-  const wrap = DsnPreview({ dsnText: opts.dsnText });
+// ---- DSH 浏览器端插件入口 ----
+// DSH 宿主通过 ctx 传入挂载点和上下文
+export function apply(ctx: {
+  container?: HTMLElement | string;
+  dsnText?: string;
+  onSelectionChange?: (sel: SelectionData) => void;
+  // 预留：DSH 插件框架可能传入的其他字段
+  [key: string]: any;
+}) {
+  const container = typeof ctx.container === 'string'
+    ? document.querySelector(ctx.container) ?? document.getElementById(ctx.container)
+    : ctx.container ?? document.getElementById('app');
+  if (!container) {
+    console.error('[dsn-preview] no container found');
+    return null;
+  }
+  const wrap = DsnPreview({ dsnText: ctx.dsnText ?? '', onSelectionChange: ctx.onSelectionChange });
   container.appendChild(wrap);
+
+  // 把实例 API 同时挂到 ctx 上，宿主可通过 ctx.getDsnSelection() / ctx.setDsnSelection() / ctx.destroyDsn() 使用
+  // 全部带 Dsn 前缀，避免与其他 DSH 插件 ctx API 命名冲突
+  (ctx as any).getDsnSelection = () => (wrap as any).getSelection();
+  (ctx as any).setDsnSelection = (sel: any) => (wrap as any).setSelection(sel);
+  (ctx as any).clearDsnSelection = () => (wrap as any).clearSelection();
+  (ctx as any).destroyDsn = () => (wrap as any).destroy();
+
   return wrap;
-};
+}
+
+// ---- Standalone 启动入口（供 host.js 独立预览页面使用）----
+// 不挂 window，由 HTML 页面直接调用
+export function mount(opts: { dsnText: string; container?: string | HTMLElement }) {
+  return apply({ container: opts.container, dsnText: opts.dsnText });
+}
+
+// ---- DSH ModuleLoader 自动注册 ----
+// 当运行在 DSH 宿主内时（有 window.__ModuleLoader__），自动把 apply/mount 注册进去
+// 独立预览页面没有 ModuleLoader，跳过（靠 IIFE globalName DSN_PREVIEW.mount 启动）
+try {
+  if (typeof window !== 'undefined' && (window as any).__ModuleLoader__ && typeof (window as any).__ModuleLoader__.load === 'function') {
+    (window as any).__ModuleLoader__.load({
+      id: '@huaqiu/dsh-dsn-preview',
+      factory: () => ({ apply, mount, default: DsnPreview }),
+    });
+  }
+} catch { /* ModuleLoader 不存在，忽略 */ }

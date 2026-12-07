@@ -5,6 +5,7 @@
   "main": "lib/host.js",
   "exports": {
     ".": { "default": "./lib/host.js" },
+    "./client": { "default": "./lib/client.js" },
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
@@ -27,6 +28,10 @@
   "dsh": {
     "bundle": {
       "patch": "cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": []
     }
   },
   "peerDependencies": {

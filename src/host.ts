@@ -91,7 +91,6 @@ export function apply(ctx: Context): () => void {
 <script src="/dsn-preview/client.js?v=${Date.now()}"></script>
 <script>
 (async () => {
-  const app = window.DSH_DSN_PREVIEW;
   const wrap = document.getElementById('app');
   const q = new URLSearchParams(location.search);
   let dsnText = '';
@@ -104,8 +103,8 @@ export function apply(ctx: Context): () => void {
     const r = await fetch('/dsn-preview/api/file?path=' + encodeURIComponent(filePath));
     dsnText = await r.text();
   }
-  if (app && dsnText) {
-    app({ dsnText });
+  if (typeof DSN_PREVIEW !== 'undefined' && dsnText) {
+    DSN_PREVIEW.mount({ dsnText, container: wrap });
   } else {
     wrap.innerHTML = '<div style="color:#888;font-family:monospace;padding:32px;text-align:center">'
       + (dsnText ? 'client.js 加载失败' : '未指定 key 或 path 参数')
