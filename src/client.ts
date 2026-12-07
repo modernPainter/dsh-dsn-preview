@@ -445,7 +445,7 @@ export default function DsnPreview(props: { dsnText: string; onSelectionChange?:
       cachedBaseLayer = buildBaseLayer();
       viewport.addChild(cachedBaseLayer);
 
-      // 自动 fit
+      // 自动 fit：只用板框边界，避免板外杂散对象把视图拉偏
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
       const accumulate = (pts: { x: number; y: number }[]) => {
         for (const p of pts) {
@@ -456,10 +456,6 @@ export default function DsnPreview(props: { dsnText: string; onSelectionChange?:
         }
       };
       accumulate(data.boundary);
-      accumulate(data.components.map(c => ({ x: c.x, y: c.y })));
-      accumulate(data.wires.map(w => ({ x: w.x1, y: w.y1 })));
-      accumulate(data.vias.map(v => ({ x: v.x, y: v.y })));
-      for (const poly of data.polys) for (const p of poly.points) accumulate([p]);
 
       if (isFinite(minX) && (maxX - minX) > 1 && (maxY - minY) > 1) {
         viewport.fit(true, maxX - minX, maxY - minY);
@@ -800,7 +796,6 @@ export default function DsnPreview(props: { dsnText: string; onSelectionChange?:
   }
 
   initPixi();
-  render();
 
   resizeObs = new ResizeObserver(() => {
     if (!app || !viewport) return;
@@ -808,8 +803,24 @@ export default function DsnPreview(props: { dsnText: string; onSelectionChange?:
     const h = wrap.clientHeight || 1;
     app.renderer.resize(w, h);
     viewport.resize(w, h);
+    // 窗口变化时也重新 fit
+    if (boardData && isFinite(boardData.boundary?.[0]?.x)) {
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const p of boardData.boundary) {
+        const px = p.x * boardData.unitScale;
+        const py = -p.y * boardData.unitScale;
+        minX = Math.min(minX, px); maxX = Math.max(maxX, px);
+        minY = Math.min(minY, py); maxY = Math.max(maxY, py);
+      }
+      if (isFinite(minX) && (maxX - minX) > 1 && (maxY - minY) > 1) {
+        viewport.fit(true, maxX - minX, maxY - minY);
+        viewport.moveCenter((minX + maxX) / 2, (minY + maxY) / 2);
+      }
+    }
   });
   resizeObs.observe(wrap);
+
+  render();
 
   (wrap as any).__destroy = destroy;
   return wrap;
