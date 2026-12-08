@@ -1,7 +1,11 @@
 {
   "name": "@huaqiu/dsh-dsn-preview",
   "version": "0.1.0",
+  "description": "DSH Spectra DSN PCB 预览插件，支持分层渲染、选择同步、对齐 KiCad PCB 编辑器交互",
+  "keywords": ["dsh", "dsn", "pcb", "preview", "kicad", "pixi.js"],
+  "license": "MIT",
   "type": "module",
+  "sideEffects": false,
   "main": "lib/host.js",
   "exports": {
     ".": { "default": "./lib/host.js" },
